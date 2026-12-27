@@ -5,12 +5,15 @@ from math import sqrt
 from oma_ber._validation import require_non_negative, require_positive
 from oma_ber.photodiode import Photodiode
 from oma_ber.receiver import Receiver
+from oma_ber.saturation import differential_responsivity_a_per_w
 from oma_ber.units import rin_db_per_hz_to_linear
 
 Q_E = 1.602176634e-19
 
 
-def shot_noise_rms_a(current_a: float, dark_current_a: float, bandwidth_hz: float) -> float:
+def shot_noise_rms_a(
+    current_a: float, dark_current_a: float, bandwidth_hz: float
+) -> float:
     """Calculate level-dependent shot noise RMS current in amperes (A).
 
     current_a and dark_current_a are currents in A. bandwidth_hz is the
@@ -57,7 +60,9 @@ def rin_noise_rms_a(
         return 0.0
 
     rin_linear_per_hz = rin_db_per_hz_to_linear(rin_db_per_hz)
-    return responsivity_a_per_w * optical_power_w * sqrt(rin_linear_per_hz * bandwidth_hz)
+    return (
+        responsivity_a_per_w * optical_power_w * sqrt(rin_linear_per_hz * bandwidth_hz)
+    )
 
 
 def total_noise_rms_a(
@@ -69,7 +74,8 @@ def total_noise_rms_a(
     """Calculate total RMS current noise in amperes (A).
 
     optical_power_w is the optical level in W and photocurrent_a is the
-    corresponding signal current in A.
+    corresponding signal current in A. The static approximation uses the
+    compressed photocurrent for shot noise and local dI/dP for small RIN.
     """
     require_non_negative(photocurrent_a, "photocurrent_a")
     sigma_shot_a = shot_noise_rms_a(
@@ -81,11 +87,16 @@ def total_noise_rms_a(
         input_noise_density_a_per_sqrt_hz=rx.input_current_noise_density_a_per_sqrt_hz,
         bandwidth_hz=rx.noise_bandwidth_hz,
     )
-    sigma_rin_a = rin_noise_rms_a(
-        responsivity_a_per_w=pd.responsivity_a_per_w,
-        optical_power_w=optical_power_w,
-        rin_db_per_hz=rx.rin_db_per_hz,
-        bandwidth_hz=rx.noise_bandwidth_hz,
+    slope_a_per_w = differential_responsivity_a_per_w(optical_power_w, pd)
+    sigma_rin_a = (
+        0.0
+        if slope_a_per_w == 0.0
+        else rin_noise_rms_a(
+            responsivity_a_per_w=slope_a_per_w,
+            optical_power_w=optical_power_w,
+            rin_db_per_hz=rx.rin_db_per_hz,
+            bandwidth_hz=rx.noise_bandwidth_hz,
+        )
     )
 
     return sqrt(sigma_shot_a**2 + sigma_tia_a**2 + sigma_rin_a**2)

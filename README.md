@@ -49,7 +49,7 @@ print(f"Required OMA at the PD input: {oma_dbm:.3f} dBm")
 With these illustrative parameters the required OMA is **−17.169 dBm**.
 Keep the unrounded value when checking the achieved BER. The search defaults
 to −40 through +10 dBm. It returns the lower bound if that already meets the
-target and raises `ValueError` if the upper bound cannot meet it.
+target and raises `ValueError` if no OMA in the allowed range meets it.
 
 ## Physical Model
 
@@ -73,7 +73,7 @@ P1 = ER * OMA / (ER - 1)
 Pavg = (P0 + P1) / 2
 ```
 
-Photodiode responsivity converts optical power to current:
+In the default linear model, photodiode responsivity converts optical power to current.
 
 ```text
 I0 = Rpd * P0
@@ -86,7 +86,7 @@ The equivalent noise bandwidth `Bn` in Hz sets how much noise is integrated.
 Shot noise depends on photocurrent and dark current. The transimpedance
 amplifier (TIA) contributes input-referred current noise at both levels.
 Relative intensity noise (RIN) describes fractional optical power fluctuations
-per unit bandwidth, so its RMS current increases with optical power.
+per unit bandwidth. Its RMS current increases with optical power in linear mode.
 
 ```text
 shot noise = sqrt(2 * q * (I + I_dark) * Bn)
@@ -124,6 +124,153 @@ At −17 dBm with the example parameters, the optimized threshold is
 13.2341 µA and BER is 3.94887 × 10⁻⁷. Midpoint detection gives
 4.14667 × 10⁻⁷, while the Q estimate gives 3.94923 × 10⁻⁷.
 
+## Static photodiode saturation
+
+The default `saturation_model="linear"` keeps `saturation_power_w` as metadata.
+Select `"static_1db"` and supply one PD-input optical power `Pc` in watts.
+This simplified model defines Pc by a 1 dB reduction in dark-subtracted DC
+photocurrent relative to the low-power extrapolation, using a current amplitude
+ratio of `10**(-1/20)`. Optical power ratios still use `10 log10`.
+
+For equally likely NRZ bits, the same point determines all reference levels.
+With `E = 10**(er_db/10)`, the optical powers in W are
+
+```text
+P1 = Pc
+P0 = Pc / E
+Pavg = Pc * (1 + 1/E) / 2
+OMA = Pc * (1 - 1/E)
+```
+
+```python
+from oma_ber import Photodiode, Receiver, oma_intervals_dbm, saturation_levels
+
+pd = Photodiode(
+    responsivity_a_per_w=0.8,
+    dark_current_a=1e-9,
+    saturation_model="static_1db",
+    saturation_power_w=100e-6,
+)
+rx = Receiver(25e9, 10e-12, -150)
+levels = saturation_levels(er_db=6.0, pd=pd)
+print(levels.p1_w, levels.pavg_w, levels.oma_w)
+print(oma_intervals_dbm(1e-12, 6.0, pd, rx))
+print(oma_intervals_dbm(1e-12, 6.0, pd, rx, limit_to_saturation=True))
+```
+
+Here P1 reaches **100 µW** at Pavg **62.56 µW** and OMA **−11.256 dBm**.
+Changing ER changes both the average and the OMA at that same P1.
+`saturation_levels` returns `None` in linear mode.
+
+### Current, noise and headroom
+
+For each optical level P in W, the static response uses low-power
+responsivity R0 in A/W and the following smooth approximation.
+
+```text
+u(P) = 1 + (10**0.1 - 1) * (P / Pc)**2
+I(P) = R0 * P / sqrt(u(P))
+dI/dP = R0 / u(P)**1.5
+```
+
+Shot noise uses the compressed photocurrent plus dark current. Small RIN
+fluctuations use the local slope `dI/dP` in place of R0. TIA noise and noise
+bandwidth stay fixed. `calculate_ber_from_oma` reports
+`modulation_compression_db = 20 log10(R0 * OMA_W / (I1 - I0))`. At P1 = Pc
+in the example, the modulation current has already compressed by 1.336 dB
+because both optical levels contribute.
+
+`saturation_margin_db` is `10 log10(Pc / P1)`. The corresponding
+`average_margin_db` and `level1_margin_db` coincide at fixed ER. If the
+device has additional optical ratings, supply `max_average_power_w` or
+`max_level1_power_w` in W to tighten the respective margin.
+`input_margin_db` gives the tighter margin. Negative values indicate
+excess power and `None` means no applicable limit. No level is clipped.
+
+### BER intervals and optical limits
+
+At high OMA both photocurrents can approach the same value and BER can rise
+again. `oma_intervals_dbm` returns the intervals meeting the target within
+the search bounds and any explicit optical ratings. `required_oma_dbm`
+returns the first lower endpoint or raises `ValueError` for an empty result.
+Endpoint sources distinguish BER crossings, search bounds, device ratings
+and the optional compression constraint.
+
+- With the parameters above, BER ≤ 10⁻¹² from **−15.306 to −0.870 dBm**.
+  The required OMA increases by 0.113 dB over the linear case.
+- Set `limit_to_saturation=True` on either search to require P1 ≤ Pc.
+  This leaves **−15.306 to −11.256 dBm**, a **4.050 dB** span.
+- `oma_power_limit_dbm` reports the optical ceiling including Pc by default.
+  Use `limit_to_saturation=False` there to consider only separate ratings.
+
+The high-power BER crossing is an extrapolation. Establishing a device's
+allowable input requires separate measurements or ratings. See the
+[model assumptions and numerical references](docs/execplans/OMA_BER_SATURATION_EXECPLAN.md).
+
+## Power-dependent PD bandwidth
+
+Phase 3 uses a separate small-signal bandwidth curve for the same PD.
+In [Ge-on-Si measurements, Fig. 2](https://www.mdpi.com/2079-4991/15/5/398),
+bandwidth fell while DC responsivity remained approximately constant.
+Supply bandwidth data at the same bias, wavelength, temperature and load as
+the DC parameters. The model makes no inference about bandwidth from Pc.
+
+Set `Receiver.symbol_rate_baud` to enable a simplified one-pole response.
+`Photodiode.bandwidth_3db_hz` is the low-power value at the 0 W anchor.
+With an empty `bandwidth_curve` the bandwidth stays fixed. Omitting both
+the symbol rate and the curve preserves the original results, including
+when a nominal PD bandwidth was already supplied.
+
+```python
+from oma_ber import (
+    BandwidthPoint, Photodiode, Receiver, calculate_ber_from_oma, oma_intervals_dbm,
+)
+
+pd = Photodiode(
+    responsivity_a_per_w=0.8,
+    dark_current_a=1e-9,
+    saturation_model="static_1db",
+    saturation_power_w=100e-6,
+    bandwidth_3db_hz=40e9,
+    # Illustrative (average PD input in W, 3 dB bandwidth in Hz).
+    bandwidth_curve=(
+        BandwidthPoint(10e-6, 40e9), BandwidthPoint(50e-6, 32e9),
+        BandwidthPoint(100e-6, 20e9), BandwidthPoint(200e-6, 10e9),
+        BandwidthPoint(500e-6, 6e9), BandwidthPoint(1e-3, 4e9),
+    ),
+)
+rx = Receiver(25e9, 10e-12, -150, symbol_rate_baud=50e9)
+row = calculate_ber_from_oma(-15.0, 6.0, pd, rx)
+print(row["effective_bandwidth_hz"], row["effective_delta_i_a"], row["ber"])
+print(oma_intervals_dbm(1e-12, 6.0, pd, rx))
+```
+
+`effective_bandwidth_hz` interpolates linearly in W and Hz at
+`Pavg = (P0 + P1) / 2`. Supply strictly increasing positive powers and
+positive, nonincreasing bandwidths. Direct evaluation beyond the last
+point raises `ValueError`. Both OMA searches stop at the end of the data
+and consider each segment separately. An interval ending there carries
+`upper_source="bandwidth_data"` when BER still meets the target.
+
+The one-pole response at the NRZ Nyquist frequency estimates the decision
+current separation. For symbol rate Rs in baud and bandwidth B in Hz,
+
+```text
+B = effective_bandwidth_hz(Pavg, pd)
+G = 1 / sqrt(1 + (Rs / (2 * B))**2)
+bandwidth_penalty_db = -20 log10(G)
+effective_delta_i_a = G * (I1 - I0)
+mu0 = (I0 + I1 - effective_delta_i_a) / 2
+mu1 = (I0 + I1 + effective_delta_i_a) / 2
+```
+
+`i0_a`, `i1_a` and `delta_i_a` retain their DC values. The threshold,
+Q and BER use `mu0_a` and `mu1_a`. The noise model keeps the original
+DC currents, RIN slopes and receiver noise bandwidth. The amplitude loss
+includes the nominal bandwidth response. To find the extra required OMA
+in dB, subtract the required OMA in dBm with fixed bandwidth at the same
+rate. For the illustrative curve above the extra OMA is **0.162 dB**.
+
 ## Units and Conventions
 
 Use finite numerical inputs. Set `rin_db_per_hz=None` to disable RIN.
@@ -135,7 +282,8 @@ The functions reject NaN and infinite inputs with a named `ValueError`.
 - `er_linear`: extinction ratio as a linear power ratio.
 - `responsivity_a_per_w`: photodiode responsivity in A/W.
 - `dark_current_a`, `i0_a`, `i1_a`, `delta_i_a`, `sigma0_a`, `sigma1_a`: currents or RMS current noise in amperes.
-- `noise_bandwidth_hz`, `bandwidth_3db_hz`: bandwidths in Hz.
+- `noise_bandwidth_hz` is the receiver noise bandwidth in Hz. `bandwidth_3db_hz` and `effective_bandwidth_hz` describe PD signal bandwidth in Hz.
+- `symbol_rate_baud` is the NRZ symbol rate in symbols/s. `BandwidthPoint.average_power_w` is average PD optical input in W.
 - `input_current_noise_density_a_per_sqrt_hz`: TIA input-referred current noise density in A/sqrt(Hz).
 - `rin_db_per_hz`: relative intensity noise in dB/Hz.
 
@@ -157,11 +305,17 @@ uv run python examples/02_sweep_oma.py
 uv run python examples/03_sweep_responsivity.py
 uv run python examples/04_required_oma.py
 uv run python examples/05_plot_oma_sweep.py
+uv run python examples/06_plot_responsivity_sweep.py
+uv run python examples/09_plot_pd_saturation.py
+uv run python examples/10_plot_pd_bandwidth.py
 ```
 
-These commands print summaries without saving files. The plotting example
-can also display the figure or save a PNG. With no path after `--save`,
-it writes `tmp/oma_sweep.png`. Relative paths start at the repository root.
+These commands print summaries without saving files. The plotting examples
+accept `--show` and `--save [path.png]`. Relative paths start at the repository root.
+
+### BER and Q versus OMA
+
+For example 05, `--save` without a path writes `tmp/oma_sweep.png`.
 
 ```bash
 uv run python examples/05_plot_oma_sweep.py --show
@@ -176,6 +330,61 @@ The calculation preserves that zero. The logarithmic BER plot rejects
 nonpositive values, so narrow the OMA range to keep all plotted BER values
 positive. The example uses −24 through −8 dBm.
 
+### Required OMA versus responsivity
+
+Example 06 varies photodiode responsivity from 0.30 to 1.10 A/W in 0.05 A/W
+steps. It solves for the PD-input OMA at each point with ER fixed at 6 dB
+and the same noise parameters as the minimal example. The default target
+BER is `1e-12`. The highlighted point at 0.80 A/W requires **−15.420 dBm**.
+Use `--target-ber` to choose another target between 0 and 0.5, exclusive.
+
+```bash
+uv run python examples/06_plot_responsivity_sweep.py --show
+uv run python examples/06_plot_responsivity_sweep.py --save
+uv run python examples/06_plot_responsivity_sweep.py --target-ber 1e-6 --save tmp/responsivity_1e-6.png
+```
+
+For example 06, `--save` without a path writes `tmp/responsivity_sweep.png`.
+
+![Required PD-input OMA versus responsivity at BER 1e-12](tmp/responsivity_sweep.png)
+
+In this simplified model, the same target BER requires the same current
+separation when only responsivity changes. Doubling responsivity halves the
+required OMA in watts, a reduction of about 3.01 dB. The example extends
+the search down to −200 dBm for targets near 0.5 and checks each solution
+by recalculating BER before plotting.
+
+### Photodiode compression and BER window
+
+Example 09 compares linear and static photocurrent, modulation compression,
+BER and the extra OMA needed at each responsivity. It compares holding Pc
+fixed with holding the compressed current `Ic = R0 * Pc * 10**(-1/20)`
+fixed. In the second case Pc scales inversely with R0. The BER panel shows
+values down to 10⁻¹⁸ and masks numerical zeros only for display.
+
+```bash
+uv run python examples/09_plot_pd_saturation.py --show
+uv run python examples/09_plot_pd_saturation.py --save
+```
+
+![Static PD compression, BER intervals and required OMA penalty](tmp/pd_saturation.png)
+
+### High-input bandwidth degradation
+
+Example 10 compares the same static PD with no signal filtering, a fixed
+40 GHz response and the illustrative bandwidth curve above. At 50 GBd,
+the BER ≤ 10⁻¹² interval changes from **−14.515 to −1.381 dBm** with
+fixed bandwidth to **−14.353 to −5.623 dBm** with the curve. At 100 GBd
+the curve gives **−12.088 to −8.656 dBm**. The orange line marks P1 = Pc.
+These comparisons include the modeled behavior above Pc.
+
+```bash
+uv run python examples/10_plot_pd_bandwidth.py --show
+uv run python examples/10_plot_pd_bandwidth.py --save
+```
+
+![PD bandwidth, effective modulation current, BER and OMA ranges](tmp/pd_bandwidth.png)
+
 ## How to Run Tests
 
 ```bash
@@ -189,21 +398,20 @@ uv run ruff check .
 - The MVP does not include time-domain intersymbol interference directly.
 - The MVP does not implement PAM4.
 - Noise bandwidth is supplied by the user; it is not automatically derived from baud rate.
-- Photodiode 3 dB bandwidth, capacitance, saturation power, return loss, and bias are stored as parameters but are not yet used in the BER calculation.
-- Bandwidth penalty and saturation behavior are planned extensions.
+- Photodiode capacitance, return loss and bias are stored as parameters. Their effects must be reflected in the supplied characteristics.
+- The one-pole approximation omits pattern-dependent eye closure, phase response, equalization and frequency-dependent noise filtering. TIA overload and damage limits require separate assessment.
 - This tool does not claim standards compliance such as TDECQ.
 
 ## Planned Extensions
 
 Planned next steps after the MVP:
 
-1. Extend the fixed-OMA responsivity sweep to plot required OMA versus responsivity.
-2. Dark-current sweep and required OMA versus dark current.
-3. TIA input noise sweep.
-4. Simple bandwidth penalty model.
-5. Photodiode capacitance and TIA input capacitance model.
-6. Saturation model with responsivity compression and bandwidth degradation.
-7. PAM4 outer OMA and 4-level BER.
-8. Measurement import for IV, CV, S21, responsivity, and saturation CSV data.
-9. Process, temperature, and bias corners.
-10. Monte Carlo and yield views.
+1. Dark-current sweep and required OMA versus dark current.
+2. TIA input noise sweep.
+3. Frequency-dependent signal and noise transfer functions.
+4. Photodiode capacitance and TIA input capacitance model.
+5. Extract bandwidth curves from measured frequency responses.
+6. PAM4 outer OMA and 4-level BER.
+7. Measurement import for IV, CV, S21, responsivity, and saturation CSV data.
+8. Process, temperature, and bias corners.
+9. Monte Carlo and yield views.
