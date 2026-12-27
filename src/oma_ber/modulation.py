@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from oma_ber._validation import require_finite, require_positive
 from oma_ber.units import db_to_linear
 
 
@@ -19,9 +20,8 @@ class NRZLevels:
 
 def nrz_levels_from_oma_er(oma_w: float, er_db: float) -> NRZLevels:
     """Calculate NRZ/OOK optical levels from OMA in watts (W) and ER in dB."""
-    if oma_w <= 0:
-        msg = "oma_w must be positive."
-        raise ValueError(msg)
+    require_positive(oma_w, "oma_w")
+    require_finite(er_db, "er_db")
 
     er_linear = db_to_linear(er_db)
     if er_linear <= 1:

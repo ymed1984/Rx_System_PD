@@ -1,29 +1,30 @@
 """Gaussian-level BER calculations for receiver current levels."""
 
-from math import sqrt
+from math import log, sqrt
 
 import numpy as np
-from scipy.optimize import minimize_scalar
+from scipy.optimize import brentq
 from scipy.special import erfc
+
+from oma_ber._validation import require_finite, require_non_negative, require_positive
 
 
 def _validate_ordered_levels(mu0_a: float, mu1_a: float) -> None:
+    require_finite(mu0_a, "mu0_a")
+    require_finite(mu1_a, "mu1_a")
     if mu1_a <= mu0_a:
         msg = "mu1_a must be larger than mu0_a."
         raise ValueError(msg)
 
 
 def _validate_positive_noise(sigma0_a: float, sigma1_a: float) -> None:
-    if sigma0_a <= 0:
-        msg = "sigma0_a must be positive."
-        raise ValueError(msg)
-    if sigma1_a <= 0:
-        msg = "sigma1_a must be positive."
-        raise ValueError(msg)
+    require_positive(sigma0_a, "sigma0_a")
+    require_positive(sigma1_a, "sigma1_a")
 
 
 def qfunc(x: float | np.ndarray) -> float | np.ndarray:
     """Calculate the Gaussian Q function for a scalar or array argument."""
+    require_finite(x, "x")
     result = 0.5 * erfc(np.asarray(x) / sqrt(2))
     if np.isscalar(x):
         return float(result)
@@ -45,6 +46,7 @@ def ber_for_threshold(
     """
     _validate_ordered_levels(mu0_a, mu1_a)
     _validate_positive_noise(sigma0_a, sigma1_a)
+    require_finite(threshold_a, "threshold_a")
 
     p_error_0 = qfunc((threshold_a - mu0_a) / sigma0_a)
     p_error_1 = qfunc((mu1_a - threshold_a) / sigma1_a)
@@ -53,28 +55,34 @@ def ber_for_threshold(
 
 
 def optimum_threshold(mu0_a: float, mu1_a: float, sigma0_a: float, sigma1_a: float) -> float:
-    """Calculate the equal-prior optimum threshold current in amperes (A)."""
+    """Minimize equal-prior BER for a single threshold in [mu0_a, mu1_a] (A).
+
+    Solve for equal Gaussian densities in a dimensionless interval so that
+    the solver tolerance is independent of the current scale. If the densities
+    do not cross between the means, the minimum is at a boundary.
+    """
     _validate_ordered_levels(mu0_a, mu1_a)
     _validate_positive_noise(sigma0_a, sigma1_a)
 
     if sigma0_a == sigma1_a:
         return (mu0_a + mu1_a) / 2
 
-    result = minimize_scalar(
-        lambda threshold_a: ber_for_threshold(
-            mu0_a,
-            mu1_a,
-            sigma0_a,
-            sigma1_a,
-            threshold_a,
-        ),
-        bounds=(mu0_a, mu1_a),
-        method="bounded",
-    )
-    if not result.success:
-        msg = "failed to find optimum threshold."
-        raise ValueError(msg)
-    return float(result.x)
+    delta_a = mu1_a - mu0_a
+    log_sigma_ratio = log(sigma1_a) - log(sigma0_a)
+
+    def log_density_ratio(fraction: float) -> float:
+        # log(pdf1 / pdf0) increases on [0, 1] and has the sign of dBER/dthreshold.
+        z0 = fraction * delta_a / sigma0_a
+        z1 = (1.0 - fraction) * delta_a / sigma1_a
+        return 0.5 * (z0 - z1) * (z0 + z1) - log_sigma_ratio
+
+    if log_density_ratio(0.0) >= 0:
+        return mu0_a
+    if log_density_ratio(1.0) <= 0:
+        return mu1_a
+
+    fraction = brentq(log_density_ratio, 0.0, 1.0, xtol=np.finfo(float).eps)
+    return mu0_a + fraction * delta_a
 
 
 def q_from_levels(mu0_a: float, mu1_a: float, sigma0_a: float, sigma1_a: float) -> float:
@@ -87,9 +95,7 @@ def q_from_levels(mu0_a: float, mu1_a: float, sigma0_a: float, sigma1_a: float) 
 
 def ber_from_q(q_rx: float) -> float:
     """Calculate the approximate BER from a receiver Q estimate."""
-    if q_rx < 0:
-        msg = "q_rx must be non-negative."
-        raise ValueError(msg)
+    require_non_negative(q_rx, "q_rx")
     return float(0.5 * erfc(q_rx / sqrt(2)))
 
 

@@ -29,7 +29,7 @@ def test_db_linear_round_trip() -> None:
 
 
 def test_rin_db_per_hz_to_linear() -> None:
-    assert rin_db_per_hz_to_linear(-150) == pytest.approx(1e-15)
+    assert rin_db_per_hz_to_linear(-150) == pytest.approx(1e-15, rel=1e-12, abs=0.0)
 
 
 def test_watt_to_dbm_rejects_non_positive_watt() -> None:

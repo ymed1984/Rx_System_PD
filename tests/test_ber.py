@@ -98,6 +98,31 @@ def test_equal_noise_optimum_threshold_is_midpoint() -> None:
     ) == pytest.approx(3e-6)
 
 
+@pytest.mark.parametrize("scale_a", [1.0, 1e-6, 1e-9])
+@pytest.mark.parametrize(
+    ("noise0", "noise1", "fraction", "expected_ber"),
+    [
+        # Independent density crossings on [0, 1] and Gaussian tail integrals.
+        (0.1, 0.3, 0.281624859662, 0.00537451150444),
+        (0.3, 0.1, 0.718375140338, 0.00537451150444),
+        (0.2, 0.2, 0.5, 0.00620966532578),
+        (0.2, 0.200000002, 0.4999999979, 0.00620966554488),
+        # No density crossing between the means. The optimum is an endpoint.
+        (5.0, 1.0, 0.0, 0.329327626966),
+        (1.0, 5.0, 1.0, 0.329327626966),
+    ],
+)
+def test_threshold_and_ber_are_independent_of_current_scale(
+    scale_a: float, noise0: float, noise1: float, fraction: float, expected_ber: float
+) -> None:
+    result = ber_from_gaussian_levels(
+        scale_a, 2 * scale_a, noise0 * scale_a, noise1 * scale_a
+    )
+    normalized = (result["threshold_a"] - scale_a) / scale_a
+    assert normalized == pytest.approx(fraction, abs=1e-10)
+    assert result["ber"] == pytest.approx(expected_ber, rel=1e-9, abs=0.0)
+
+
 def test_q_from_levels_matches_execplan_equation() -> None:
     assert q_from_levels(
         mu0_a=1e-6,

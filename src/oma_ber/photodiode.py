@@ -2,11 +2,12 @@
 
 from dataclasses import dataclass
 
+from oma_ber._validation import require_non_negative, require_positive
+
 
 def _validate_optional_positive(value: float | None, name: str) -> None:
-    if value is not None and value <= 0:
-        msg = f"{name} must be positive when provided."
-        raise ValueError(msg)
+    if value is not None:
+        require_positive(value, name)
 
 
 @dataclass(frozen=True)
@@ -27,12 +28,8 @@ class Photodiode:
     bias_v: float | None = None
 
     def __post_init__(self) -> None:
-        if self.responsivity_a_per_w <= 0:
-            msg = "responsivity_a_per_w must be positive."
-            raise ValueError(msg)
-        if self.dark_current_a < 0:
-            msg = "dark_current_a must be non-negative."
-            raise ValueError(msg)
+        require_positive(self.responsivity_a_per_w, "responsivity_a_per_w")
+        require_non_negative(self.dark_current_a, "dark_current_a")
 
         _validate_optional_positive(self.bandwidth_3db_hz, "bandwidth_3db_hz")
         _validate_optional_positive(self.capacitance_f, "capacitance_f")

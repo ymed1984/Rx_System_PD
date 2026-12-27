@@ -19,7 +19,7 @@ The package uses a `src/oma_ber/` layout. Tests are configured to import from `s
 ## Minimal Example
 
 ```python
-from oma_ber import Photodiode, Receiver, calculate_ber_from_oma
+from oma_ber import Photodiode, Receiver, calculate_ber_from_oma, required_oma_dbm
 
 pd = Photodiode(
     responsivity_a_per_w=0.8,
@@ -41,9 +41,15 @@ result = calculate_ber_from_oma(
 )
 
 print(result["q_rx"], result["ber"])
+
+oma_dbm = required_oma_dbm(target_ber=1e-6, er_db=6.0, pd=pd, rx=rx)
+print(f"Required OMA at the PD input: {oma_dbm:.3f} dBm")
 ```
 
-The example parameters are illustrative, not specifications.
+With these illustrative parameters the required OMA is **−17.169 dBm**.
+Keep the unrounded value when checking the achieved BER. The search defaults
+to −40 through +10 dBm. It returns the lower bound if that already meets the
+target and raises `ValueError` if the upper bound cannot meet it.
 
 ## Physical Model
 
@@ -75,7 +81,12 @@ I1 = Rpd * P1
 Delta_I = Rpd * OMA
 ```
 
-The receiver noise model is level-dependent:
+The receiver combines independent RMS noise currents at each optical level.
+The equivalent noise bandwidth `Bn` in Hz sets how much noise is integrated.
+Shot noise depends on photocurrent and dark current. The transimpedance
+amplifier (TIA) contributes input-referred current noise at both levels.
+Relative intensity noise (RIN) describes fractional optical power fluctuations
+per unit bandwidth, so its RMS current increases with optical power.
 
 ```text
 shot noise = sqrt(2 * q * (I + I_dark) * Bn)
@@ -84,23 +95,39 @@ RIN noise = Rpd * P * sqrt(RIN_linear * Bn)
 total noise = sqrt(shot^2 + TIA^2 + RIN^2)
 ```
 
-The BER model assumes two Gaussian current distributions and an electrical decision threshold. For threshold `gamma`:
+BER is the average probability of a wrong decision for equally likely 0 and 1
+bits. Each current level has a Gaussian distribution with mean `mu` and RMS
+noise `sigma`. A current above the threshold `gamma` is decoded as 1.
 
 ```text
 BER = 0.5 * [Q((gamma - mu0) / sigma0) + Q((mu1 - gamma) / sigma1)]
 Q(x) = 0.5 * erfc(x / sqrt(2))
 ```
 
-The convenience receiver Q estimate is:
+By default, `ber` uses the single threshold that minimizes BER between
+`mu0` and `mu1`. The solver locates the crossing of the two log densities
+on a normalized interval. It selects the best endpoint if there is no
+crossing, and the midpoint for equal noise. Use `optimize_threshold=False`
+in `calculate_ber_from_oma` to force midpoint detection.
+
+The dimensionless receiver Q measures current separation relative to the
+sum of the RMS noise currents. The separate `ber_from_q` estimate is
+independent of the threshold setting. It agrees with the optimum BER for
+equal noise and can differ when the noise levels are unequal.
 
 ```text
 Q_rx = (mu1 - mu0) / (sigma1 + sigma0)
 BER_Q = 0.5 * erfc(Q_rx / sqrt(2))
 ```
 
+At −17 dBm with the example parameters, the optimized threshold is
+13.2341 µA and BER is 3.94887 × 10⁻⁷. Midpoint detection gives
+4.14667 × 10⁻⁷, while the Q estimate gives 3.94923 × 10⁻⁷.
+
 ## Units and Conventions
 
-Function and field names include units where physical units matter:
+Use finite numerical inputs. Set `rin_db_per_hz=None` to disable RIN.
+The functions reject NaN and infinite inputs with a named `ValueError`.
 
 - `oma_dbm`: OMA in dBm.
 - `oma_w`, `p0_w`, `p1_w`, `pavg_w`: optical powers in watts.
@@ -129,9 +156,25 @@ uv run python examples/01_nrz_oma_to_ber.py
 uv run python examples/02_sweep_oma.py
 uv run python examples/03_sweep_responsivity.py
 uv run python examples/04_required_oma.py
+uv run python examples/05_plot_oma_sweep.py
 ```
 
-The examples print numerical results and do not write files.
+These commands print summaries without saving files. The plotting example
+can also display the figure or save a PNG. With no path after `--save`,
+it writes `tmp/oma_sweep.png`. Relative paths start at the repository root.
+
+```bash
+uv run python examples/05_plot_oma_sweep.py --show
+uv run python examples/05_plot_oma_sweep.py --save tmp/oma_sweep.png
+```
+
+![BER and receiver Q versus PD-input OMA for the example parameters](tmp/oma_sweep.png)
+
+At high OMA, a tiny Gaussian tail probability can underflow to `0.0` in
+floating-point arithmetic. This does not establish error-free reception.
+The calculation preserves that zero. The logarithmic BER plot rejects
+nonpositive values, so narrow the OMA range to keep all plotted BER values
+positive. The example uses −24 through −8 dBm.
 
 ## How to Run Tests
 
@@ -154,7 +197,7 @@ uv run ruff check .
 
 Planned next steps after the MVP:
 
-1. Responsivity sweep and required OMA versus responsivity.
+1. Extend the fixed-OMA responsivity sweep to plot required OMA versus responsivity.
 2. Dark-current sweep and required OMA versus dark current.
 3. TIA input noise sweep.
 4. Simple bandwidth penalty model.

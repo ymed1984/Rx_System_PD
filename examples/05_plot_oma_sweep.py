@@ -51,6 +51,8 @@ def main() -> None:
     results = build_example_results()
     fig, axes = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True)
     plot_oma_sweep(results, ax=axes[0])
+    # Label the full example range in 30-decade steps, up to probability 1.
+    axes[0].set_yticks(np.logspace(0, -240, 9))
     plot_q_vs_oma(results, ax=axes[1])
     fig.suptitle("Example NRZ/OOK Scalar Gaussian OMA Sweep")
 

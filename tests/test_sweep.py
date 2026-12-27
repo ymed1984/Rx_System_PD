@@ -81,6 +81,54 @@ def test_sweep_oma_returns_one_result_per_oma_value() -> None:
     assert [result["oma_dbm"] for result in results] == pytest.approx(oma_values_dbm)
 
 
+# Reference values from independent bisection of the Gaussian density crossing
+# and math.erfc, as recorded in OMA_BER_STABILIZATION_EXECPLAN.md.
+@pytest.mark.parametrize(
+    ("oma_dbm", "threshold_a", "expected_ber"),
+    [
+        (-20.0, 6.661641240e-6, 6.166426545e-3),
+        (-18.0, 10.530755218e-6, 4.066346460e-5),
+        (-17.0, 13.234079454e-6, 3.948867520e-7),
+        (-16.0, 16.623860489e-6, 3.205596415e-10),
+    ],
+)
+def test_optimized_receiver_matches_reference(
+    oma_dbm: float, threshold_a: float, expected_ber: float
+) -> None:
+    result = calculate_ber_from_oma(oma_dbm, 6.0, example_pd(), example_rx())
+
+    assert result["threshold_a"] == pytest.approx(threshold_a, abs=1e-12)
+    assert result["ber"] == pytest.approx(expected_ber, rel=1e-6, abs=0.0)
+
+
+def test_optimization_changes_only_threshold_and_ber() -> None:
+    pd, rx = example_pd(), example_rx()
+    optimized = calculate_ber_from_oma(-17.0, 6.0, pd, rx)
+    midpoint = calculate_ber_from_oma(-17.0, 6.0, pd, rx, optimize_threshold=False)
+
+    assert midpoint["threshold_a"] == (midpoint["i0_a"] + midpoint["i1_a"]) / 2
+    assert midpoint["ber"] == pytest.approx(4.146665321e-7, rel=1e-6, abs=0.0)
+    assert optimized["ber"] < midpoint["ber"]
+    for key in midpoint.keys() - {"threshold_a", "ber"}:
+        assert optimized[key] == midpoint[key]
+
+
+def test_dense_oma_sweep_decreases_and_never_exceeds_midpoint_ber() -> None:
+    pd, rx = example_pd(), example_rx()
+    oma_dbm = np.linspace(-24.0, -8.0, 1601)
+    results = sweep_oma(oma_dbm, 6.0, pd, rx)
+    ber = np.array([row["ber"] for row in results])
+
+    assert len(ber) == len(oma_dbm)
+    assert np.all(ber > 0)
+    assert np.all(np.diff(ber) < 0)
+    for row in results:
+        midpoint = calculate_ber_from_oma(
+            row["oma_dbm"], 6.0, pd, rx, optimize_threshold=False
+        )
+        assert row["ber"] <= midpoint["ber"], row["oma_dbm"]
+
+
 def test_ber_decreases_as_oma_increases() -> None:
     results = sweep_oma(
         oma_dbm_values=np.array([-25.0, -20.0, -15.0, -10.0]),
@@ -110,6 +158,26 @@ def test_required_oma_dbm_reaches_target_ber() -> None:
     result = calculate_ber_from_oma(oma_dbm, er_db=6, pd=pd, rx=rx)
 
     assert result["ber"] == pytest.approx(target_ber, rel=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("target_ber", "expected_dbm"),
+    [
+        (1e-3, -19.072343839),
+        (1e-6, -17.169077139),
+        (1e-9, -16.133725865),
+        (1e-12, -15.419616795),
+    ],
+)
+def test_required_oma_matches_reference_and_round_trips(
+    target_ber: float, expected_dbm: float
+) -> None:
+    pd, rx = example_pd(), example_rx()
+    oma_dbm = required_oma_dbm(target_ber, 6.0, pd, rx)
+    result = calculate_ber_from_oma(oma_dbm, 6.0, pd, rx)
+
+    assert oma_dbm == pytest.approx(expected_dbm, abs=1e-6)
+    assert result["ber"] == pytest.approx(target_ber, rel=1e-6, abs=0.0)
 
 
 def test_required_oma_dbm_returns_minimum_if_min_already_meets_target() -> None:

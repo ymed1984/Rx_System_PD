@@ -2,6 +2,7 @@
 
 from math import sqrt
 
+from oma_ber._validation import require_non_negative, require_positive
 from oma_ber.photodiode import Photodiode
 from oma_ber.receiver import Receiver
 from oma_ber.units import rin_db_per_hz_to_linear
@@ -15,15 +16,9 @@ def shot_noise_rms_a(current_a: float, dark_current_a: float, bandwidth_hz: floa
     current_a and dark_current_a are currents in A. bandwidth_hz is the
     noise bandwidth in Hz.
     """
-    if current_a < 0:
-        msg = "current_a must be non-negative."
-        raise ValueError(msg)
-    if dark_current_a < 0:
-        msg = "dark_current_a must be non-negative."
-        raise ValueError(msg)
-    if bandwidth_hz <= 0:
-        msg = "bandwidth_hz must be positive."
-        raise ValueError(msg)
+    require_non_negative(current_a, "current_a")
+    require_non_negative(dark_current_a, "dark_current_a")
+    require_positive(bandwidth_hz, "bandwidth_hz")
 
     return sqrt(2 * Q_E * (current_a + dark_current_a) * bandwidth_hz)
 
@@ -36,12 +31,10 @@ def tia_noise_rms_a(
 
     input_noise_density_a_per_sqrt_hz is in A/sqrt(Hz). bandwidth_hz is in Hz.
     """
-    if input_noise_density_a_per_sqrt_hz < 0:
-        msg = "input_noise_density_a_per_sqrt_hz must be non-negative."
-        raise ValueError(msg)
-    if bandwidth_hz <= 0:
-        msg = "bandwidth_hz must be positive."
-        raise ValueError(msg)
+    require_non_negative(
+        input_noise_density_a_per_sqrt_hz, "input_noise_density_a_per_sqrt_hz"
+    )
+    require_positive(bandwidth_hz, "bandwidth_hz")
 
     return input_noise_density_a_per_sqrt_hz * sqrt(bandwidth_hz)
 
@@ -57,15 +50,9 @@ def rin_noise_rms_a(
     responsivity_a_per_w is in A/W, optical_power_w is in W,
     rin_db_per_hz is in dB/Hz when provided, and bandwidth_hz is in Hz.
     """
-    if responsivity_a_per_w <= 0:
-        msg = "responsivity_a_per_w must be positive."
-        raise ValueError(msg)
-    if optical_power_w < 0:
-        msg = "optical_power_w must be non-negative."
-        raise ValueError(msg)
-    if bandwidth_hz <= 0:
-        msg = "bandwidth_hz must be positive."
-        raise ValueError(msg)
+    require_positive(responsivity_a_per_w, "responsivity_a_per_w")
+    require_non_negative(optical_power_w, "optical_power_w")
+    require_positive(bandwidth_hz, "bandwidth_hz")
     if rin_db_per_hz is None:
         return 0.0
 
@@ -84,6 +71,7 @@ def total_noise_rms_a(
     optical_power_w is the optical level in W and photocurrent_a is the
     corresponding signal current in A.
     """
+    require_non_negative(photocurrent_a, "photocurrent_a")
     sigma_shot_a = shot_noise_rms_a(
         current_a=photocurrent_a,
         dark_current_a=pd.dark_current_a,

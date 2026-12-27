@@ -1,5 +1,7 @@
 """Simple link-budget helpers for OMA at the photodiode input."""
 
+from oma_ber._validation import require_finite, require_non_negative
+
 
 def pd_input_oma_dbm(
     tx_oma_dbm: float,
@@ -11,14 +13,12 @@ def pd_input_oma_dbm(
     tx_oma_dbm is the transmitter OMA in dBm. losses_db and margin_db are
     power penalties in dB.
     """
+    require_finite(tx_oma_dbm, "tx_oma_dbm")
     if not isinstance(losses_db, list | tuple):
         msg = "losses_db must be a list or tuple of dB losses."
         raise ValueError(msg)
-    if any(loss_db < 0 for loss_db in losses_db):
-        msg = "losses_db values must be non-negative."
-        raise ValueError(msg)
-    if margin_db < 0:
-        msg = "margin_db must be non-negative."
-        raise ValueError(msg)
+    for loss_db in losses_db:
+        require_non_negative(loss_db, "losses_db values")
+    require_non_negative(margin_db, "margin_db")
 
     return tx_oma_dbm - sum(losses_db) - margin_db

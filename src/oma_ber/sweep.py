@@ -5,6 +5,7 @@ from typing import Any
 import numpy as np
 from scipy.optimize import brentq
 
+from oma_ber._validation import require_finite
 from oma_ber.ber import ber_from_gaussian_levels
 from oma_ber.modulation import nrz_levels_from_oma_er
 from oma_ber.noise import total_noise_rms_a
@@ -24,7 +25,10 @@ def calculate_ber_from_oma(
 
     The returned optical powers are in W, currents and RMS noise values are in A,
     and threshold_a is the receiver decision threshold in A.
+    The default minimizes BER between the two means. Set optimize_threshold
+    to False for the midpoint. Very small BER values can underflow to zero.
     """
+    require_finite(oma_dbm, "oma_dbm")
     oma_w = dbm_to_watt(oma_dbm)
     levels = nrz_levels_from_oma_er(oma_w=oma_w, er_db=er_db)
 
@@ -78,6 +82,8 @@ def sweep_oma(
     rx: Receiver,
 ) -> list[dict[str, Any]]:
     """Calculate BER results for an array of OMA values in dBm."""
+    require_finite(oma_dbm_values, "oma_dbm_values")
+    require_finite(er_db, "er_db")
     return [
         calculate_ber_from_oma(
             oma_dbm=float(oma_dbm),
@@ -97,7 +103,14 @@ def required_oma_dbm(
     oma_dbm_min: float = -40.0,
     oma_dbm_max: float = 10.0,
 ) -> float:
-    """Find the OMA in dBm required to reach target_ber."""
+    """Find the PD-input OMA in dBm required to reach target_ber at ER in dB.
+
+    Return the lower bound if it already meets the target. Raise ValueError
+    if the upper bound cannot reach the target.
+    """
+    require_finite(target_ber, "target_ber")
+    require_finite(oma_dbm_min, "oma_dbm_min")
+    require_finite(oma_dbm_max, "oma_dbm_max")
     if not 0 < target_ber < 0.5:
         msg = "target_ber must be between 0 and 0.5."
         raise ValueError(msg)
