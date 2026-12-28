@@ -6,6 +6,11 @@ This package implements a Python-based optical modulation amplitude (OMA) to bit
 
 The current MVP is a simplified scalar NRZ/OOK Gaussian-noise model. It converts optical OMA and extinction ratio (ER) into optical 0/1 powers, photodiode currents, level-dependent noise, receiver Q estimate, BER, and required OMA for a target BER.
 
+## 日本語ドキュメント
+
+- [光入力から BER までの物理原理](docs/OMA_BER_PHYSICS.md) では、光電変換、雑音、静的圧縮、帯域低下、判定しきい値を、文献と数値例を交えて説明します。
+- [OMA–BER 計算の実装と再現手順](docs/OMA_BER_IMPLEMENTATION.md) では、原理とコードの対応、設定方法、結果の読み方、計算例とテストを確認できます。
+
 ## Installation
 
 This repository is configured for Python 3.12 or newer and `uv`.
