@@ -1,24 +1,20 @@
 """Top-level OMA-to-BER calculations and OMA sweeps."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
-from math import ceil, isclose, log10
+from math import isclose, log10
 from typing import Any, Literal
 
 import numpy as np
-from scipy.optimize import brentq, minimize_scalar
 
+from oma_ber._oma_domain import SearchInterval, _join, _segments
+from oma_ber._oma_solver import _Unresolved, _grid, _windows
 from oma_ber._validation import require_finite
-from oma_ber.bandwidth import (
-    _validate_bandwidth_inputs,
-    effective_bandwidth_hz,
-    nrz_bandwidth_gain,
-)
-from oma_ber.ber import ber_from_gaussian_levels
+from oma_ber.bandwidth import effective_bandwidth_hz, nrz_bandwidth_gain
 from oma_ber.modulation import nrz_levels_from_oma_er
 from oma_ber.noise import total_noise_rms_a
 from oma_ber.photodiode import Photodiode
 from oma_ber.receiver import Receiver
+from oma_ber.rx_analysis import _decision
 from oma_ber.saturation import (
     _modulation_gain,
     _oma_power_limit,
@@ -26,6 +22,13 @@ from oma_ber.saturation import (
     photocurrent_a,
 )
 from oma_ber.units import dbm_to_watt, watt_to_dbm
+
+
+def _validate_bandwidth_inputs(pd: Photodiode, rx: Receiver) -> None:
+    if pd.bandwidth_curve and rx.symbol_rate_baud is None:
+        raise ValueError("BER with bandwidth_curve requires symbol_rate_baud.")
+    if rx.symbol_rate_baud is not None and pd.bandwidth_3db_hz is None:
+        raise ValueError("BER with symbol_rate_baud requires bandwidth_3db_hz.")
 
 
 def calculate_ber_from_oma(
@@ -87,28 +90,17 @@ def calculate_ber_from_oma(
         delta_i_a = pd.responsivity_a_per_w * oma_w * gain
         compression_db = -20 * log10(gain) if gain else float("inf")
 
-    # Only the modulation current is attenuated. Preserve the mean and use
-    # the DC photocurrents above for shot noise and the static slope for RIN.
-    effective_delta_a = delta_i_a * bandwidth_gain
-    inward_a = (delta_i_a - effective_delta_a) / 2
-    mu0_a = i0_a + inward_a
-    # Reconstruct the upper decision level in the same coordinates as
-    # the threshold so rounding cannot put the threshold above mu1_a.
-    mu1_a = i1_a if rx.symbol_rate_baud is None else mu0_a + effective_delta_a
-    # In deep compression both means can round to the same float. Solve
-    # relative to the low level, preserving the original linear path.
-    translated = pd.saturation_model == "static_1db" or rx.symbol_rate_baud is not None
-    offset_a = mu0_a if translated else 0.0
-    if effective_delta_a == 0 and translated:
-        ber_result = {"threshold_a": 0.0, "q_rx": 0.0, "ber": 0.5, "ber_from_q": 0.5}
-    else:
-        ber_result = ber_from_gaussian_levels(
-            mu0_a=0.0 if translated else mu0_a,
-            mu1_a=effective_delta_a if translated else mu1_a,
-            sigma0_a=sigma0_a,
-            sigma1_a=sigma1_a,
-            optimize_threshold=optimize_threshold,
-        )
+    # Preserve the legacy linear path and its rounding when no rate was set.
+    decision = _decision(
+        i0_a=i0_a,
+        delta_i_a=delta_i_a,
+        bandwidth_gain=bandwidth_gain,
+        sigma0_a=sigma0_a,
+        sigma1_a=sigma1_a,
+        optimize_threshold=optimize_threshold,
+        legacy_mu1_a=i1_a if rx.symbol_rate_baud is None else None,
+        relative=pd.saturation_model == "static_1db" or rx.symbol_rate_baud is not None,
+    )
 
     return {
         "oma_dbm": oma_dbm,
@@ -125,17 +117,17 @@ def calculate_ber_from_oma(
         "bandwidth_penalty_db": -20 * log10(bandwidth_gain)
         if bandwidth_gain
         else float("inf"),
-        "effective_delta_i_a": effective_delta_a,
-        "mu0_a": mu0_a,
-        "mu1_a": mu1_a,
+        "effective_delta_i_a": decision["effective_delta_i_a"],
+        "mu0_a": decision["mu0_a"],
+        "mu1_a": decision["mu1_a"],
         "sigma0_a": sigma0_a,
         "sigma1_a": sigma1_a,
         "modulation_compression_db": compression_db,
         **input_power_margins_db(levels, pd),
-        "threshold_a": ber_result["threshold_a"] + offset_a,
-        "q_rx": ber_result["q_rx"],
-        "ber": ber_result["ber"],
-        "ber_from_q": ber_result["ber_from_q"],
+        "threshold_a": decision["threshold_a"],
+        "q_rx": decision["q_rx"],
+        "ber": decision["ber"],
+        "ber_from_q": decision["ber_from_q"],
     }
 
 
@@ -183,44 +175,6 @@ class OMAInterval:
         return self.upper_dbm - self.lower_dbm
 
 
-def _sample_ber(
-    ber: Callable[[float], float],
-    lower_dbm: float,
-    upper_dbm: float,
-) -> list[tuple[float, float]]:
-    """Bracket extrema, including narrow dips between samples and near the ends."""
-    # The grid locates candidate extrema only. Root accuracy is independent
-    # of this step. Refine in local dB coordinates for near-tangent targets.
-    # Reject out-of-range inputs before allocating a grid proportional to
-    # the requested span in dB.
-    samples = {lower_dbm: ber(lower_dbm), upper_dbm: ber(upper_dbm)}
-    max_step_db = 0.25
-    count = max(3, ceil((upper_dbm - lower_dbm) / max_step_db) + 1)
-    grid = np.linspace(lower_dbm, upper_dbm, count).tolist()
-    samples.update((x, ber(x)) for x in grid[1:-1])
-    for i, x in enumerate(grid):
-        left = grid[max(0, i - 1)]
-        right = grid[min(count - 1, i + 1)]
-        a, b, c = samples[left], samples[x], samples[right]
-        if b <= min(a, c) and b < max(a, c) and b > 0:
-            sign = 1
-        elif b >= max(a, c) and b > min(a, c) and b < 0.5:
-            sign = -1
-        else:
-            continue
-        result = minimize_scalar(
-            lambda shift: sign * ber(x + shift),
-            bounds=(left - x, right - x),
-            method="bounded",
-            options={"xatol": 1e-10},
-        )
-        if not result.success:
-            raise ValueError("Could not resolve the BER extremum in the OMA search.")
-        if result.fun < sign * b:
-            samples[float(x + result.x)] = float(sign * result.fun)
-    return sorted(samples.items())
-
-
 def _search_oma(
     target_ber: float,
     er_db: float,
@@ -266,65 +220,39 @@ def _search_oma(
     def ber(x: float) -> float:
         return calculate_ber_from_oma(x, er_db, pd, rx)["ber"]
 
-    if oma_dbm_max == oma_dbm_min:
-        points = [(oma_dbm_min, ber(oma_dbm_min))]
-    elif pd.saturation_model == "static_1db" or knots_dbm:
-        # Refine extrema within each smooth segment separately. A corner
-        # itself may be the only feasible point or split two BER windows.
-        bounds = [
-            oma_dbm_min,
-            *(x for x in knots_dbm if oma_dbm_min < x < oma_dbm_max),
-            oma_dbm_max,
-        ]
-        points = []
-        for lower, upper in zip(bounds, bounds[1:]):
-            segment = _sample_ber(ber, lower, upper)
-            points.extend(segment[1:] if points else segment)
-        # Allow for rounding at a tangency without accepting BER = 0.5
-        # when the target is very close to random decisions.
-        tolerance = 1e-12 * min(target_ber, 0.5 - target_ber)
-        points = [
-            (x, target_ber if abs(y - target_ber) <= tolerance else y)
-            for x, y in points
-        ]
-    else:
-        # A linear PD with constant gain needs only the endpoints.
-        points = [(oma_dbm_min, ber(oma_dbm_min)), (oma_dbm_max, ber(oma_dbm_max))]
-
-    def crossing(index: int) -> float:
-        x = brentq(
-            lambda power: ber(power) - target_ber,
-            points[index][0],
-            points[index + 1][0],
-            # A steep bandwidth transition can amplify dBm rounding in BER.
-            xtol=1e-14,
+    # Legacy declarations above have no acquisition connection. Keep their
+    # original W-based priority and rounding, sharing the scalar solver only.
+    span = SearchInterval(oma_dbm_min, oma_dbm_max)
+    refine = pd.saturation_model == "static_1db" or bool(knots_dbm)
+    pieces = []
+    if refine:
+        # Reject unrepresentable powers before allocating a grid for this span.
+        ber(oma_dbm_min)
+        ber(oma_dbm_max)
+    best = 0.5
+    for segment in _segments(span, tuple(knots_dbm)):
+        try:
+            grid = (
+                _grid(segment, 0.25)
+                if refine
+                else [segment.lower_dbm, segment.upper_dbm]
+            )
+            windows, minimum = _windows(
+                segment, grid, ber, target_ber, "ber", refine=refine
+            )
+        except _Unresolved as exc:
+            raise ValueError(str(exc)) from exc
+        pieces.extend(windows)
+        best = min(best, minimum)
+    return [
+        OMAInterval(
+            s.lower_dbm,
+            s.upper_dbm,
+            "ber" if "ber" in s.lower_reasons else "search",
+            "ber" if "ber" in s.upper_reasons else upper_bound,
         )
-        if not isclose(ber(x), target_ber, rel_tol=1e-6):
-            raise ValueError("Cannot resolve target_ber at floating-point precision.")
-        return float(x)
-
-    intervals = []
-    start = None
-    lower_source: Literal["ber", "search"]
-    upper_source: _UpperSource
-    for i, (x, value) in enumerate(points):
-        at_target = value == target_ber
-        if value > target_ber:
-            continue
-        if start is None:
-            start = x if i == 0 or at_target else crossing(i - 1)
-            lower_source = "search" if i == 0 and not at_target else "ber"
-        if i == len(points) - 1:
-            end = x
-            upper_source = "ber" if at_target else upper_bound
-        elif points[i + 1][1] > target_ber:
-            end = x if at_target else crossing(i)
-            upper_source = "ber"
-        else:
-            continue
-        intervals.append(OMAInterval(start, end, lower_source, upper_source))
-        start = None
-    return intervals, min(value for _, value in points)
+        for s in _join(pieces)
+    ], best
 
 
 def oma_intervals_dbm(

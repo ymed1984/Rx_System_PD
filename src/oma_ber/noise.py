@@ -2,13 +2,13 @@
 
 from math import sqrt
 
+from oma_ber._shot import Q_E as Q_E
+from oma_ber._shot import shot_psd_a2_per_hz
 from oma_ber._validation import require_non_negative, require_positive
 from oma_ber.photodiode import Photodiode
 from oma_ber.receiver import Receiver
 from oma_ber.saturation import differential_responsivity_a_per_w
 from oma_ber.units import rin_db_per_hz_to_linear
-
-Q_E = 1.602176634e-19
 
 
 def shot_noise_rms_a(
@@ -23,7 +23,7 @@ def shot_noise_rms_a(
     require_non_negative(dark_current_a, "dark_current_a")
     require_positive(bandwidth_hz, "bandwidth_hz")
 
-    return sqrt(2 * Q_E * (current_a + dark_current_a) * bandwidth_hz)
+    return sqrt(shot_psd_a2_per_hz(current_a + dark_current_a) * bandwidth_hz)
 
 
 def tia_noise_rms_a(
@@ -65,6 +65,17 @@ def rin_noise_rms_a(
     )
 
 
+def _local_rin_rms_a(
+    slope_a_per_w: float, optical_power_w: float, rx: Receiver
+) -> float:
+    """Convert optical fluctuations at the local DC slope [A/W] to A RMS."""
+    if slope_a_per_w == 0.0:
+        return 0.0
+    return rin_noise_rms_a(
+        slope_a_per_w, optical_power_w, rx.rin_db_per_hz, rx.noise_bandwidth_hz
+    )
+
+
 def total_noise_rms_a(
     optical_power_w: float,
     photocurrent_a: float,
@@ -88,15 +99,6 @@ def total_noise_rms_a(
         bandwidth_hz=rx.noise_bandwidth_hz,
     )
     slope_a_per_w = differential_responsivity_a_per_w(optical_power_w, pd)
-    sigma_rin_a = (
-        0.0
-        if slope_a_per_w == 0.0
-        else rin_noise_rms_a(
-            responsivity_a_per_w=slope_a_per_w,
-            optical_power_w=optical_power_w,
-            rin_db_per_hz=rx.rin_db_per_hz,
-            bandwidth_hz=rx.noise_bandwidth_hz,
-        )
-    )
+    sigma_rin_a = _local_rin_rms_a(slope_a_per_w, optical_power_w, rx)
 
     return sqrt(sigma_shot_a**2 + sigma_tia_a**2 + sigma_rin_a**2)

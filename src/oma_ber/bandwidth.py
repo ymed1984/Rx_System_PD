@@ -1,10 +1,9 @@
-"""Simplified PD signal response at the NRZ Nyquist frequency."""
+"""Simplified one-pole PD signal response for NRZ and RF analysis."""
 
 from math import hypot, isclose
 
 from oma_ber._validation import require_non_negative, require_positive
 from oma_ber.photodiode import Photodiode
-from oma_ber.receiver import Receiver
 
 
 def effective_bandwidth_hz(average_power_w: float, pd: Photodiode) -> float:
@@ -39,6 +38,11 @@ def effective_bandwidth_hz(average_power_w: float, pd: Photodiode) -> float:
     )
 
 
+def _one_pole_gain(bandwidth_3db_hz: float, frequency_hz: float) -> float:
+    """Return current amplitude gain at a frequency in Hz."""
+    return bandwidth_3db_hz / hypot(bandwidth_3db_hz, frequency_hz)
+
+
 def nrz_bandwidth_gain(bandwidth_3db_hz: float, symbol_rate_baud: float) -> float:
     """Return one-pole current amplitude gain at half the NRZ baud rate.
 
@@ -47,11 +51,4 @@ def nrz_bandwidth_gain(bandwidth_3db_hz: float, symbol_rate_baud: float) -> floa
     """
     require_positive(bandwidth_3db_hz, "bandwidth_3db_hz")
     require_positive(symbol_rate_baud, "symbol_rate_baud")
-    return bandwidth_3db_hz / hypot(bandwidth_3db_hz, symbol_rate_baud / 2)
-
-
-def _validate_bandwidth_inputs(pd: Photodiode, rx: Receiver) -> None:
-    if pd.bandwidth_curve and rx.symbol_rate_baud is None:
-        raise ValueError("BER with bandwidth_curve requires symbol_rate_baud.")
-    if rx.symbol_rate_baud is not None and pd.bandwidth_3db_hz is None:
-        raise ValueError("BER with symbol_rate_baud requires bandwidth_3db_hz.")
+    return _one_pole_gain(bandwidth_3db_hz, symbol_rate_baud / 2)
