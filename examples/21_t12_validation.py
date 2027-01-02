@@ -3,19 +3,25 @@
 import argparse
 import csv
 from dataclasses import asdict, replace
+from hashlib import sha256
 from importlib import import_module
 import json
-from math import atan2, degrees, isfinite, log10, sqrt
+from math import atan2, degrees, log10, sqrt
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 import numpy as np
-from scipy.special import betaincinv, betainccinv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import oma_ber as ob
+from oma_ber._ber_validation import (
+    brackets,
+    compare_interval as compare_interval,
+    count_interval as count_interval,
+)
 
 fit_demo = import_module("examples.13_fit_pd_transport")
 dark_demo = import_module("examples.20_dark_current_physics")
@@ -29,79 +35,30 @@ ALPHA = 0.05
 # Fixed calibration and validation grids. 10 µW covers P0 near sensitivity.
 POWERS_W = (10e-6, *fit_demo.TRAIN_POWERS_W)
 FREQUENCIES_HZ = fit_demo.TRAIN_FREQUENCIES_HZ
+VALIDATION_W = tuple(i * 20e-6 for i in range(1, 51))
+PROTOCOL = "t12-transport-v1"
+CORRECTION = "SI-fixed-dark-subtraction-v1"
 Tables = dict[str, list[dict]]
 
 
-def count_interval(errors: int, bits: int, comparisons: int) -> tuple[float, float]:
-    """両側の正確二項区間。系列内の比較点数で両裾の確率を補正する。"""
-    if not all(type(n) is int for n in (errors, bits, comparisons)) or not (
-        0 <= errors <= bits and bits > 0 and comparisons > 0
-    ):
-        raise ValueError("誤り数・有効ビット数・比較点数を確認してください。")
-    tail = ALPHA / (2 * comparisons)
-    lo = float(betaincinv(errors, bits - errors + 1, tail)) if errors else 0.0
-    hi = float(betainccinv(errors + 1, bits - errors, tail)) if errors < bits else 1.0
-    if not 0 <= lo <= hi <= 1:
-        raise ValueError("BER 信頼区間の計算が未収束です。")
-    return lo, hi
-
-
-def brackets(rows: list[dict]) -> dict:
-    """等間隔の合成掃引から単一の谷の両境界候補 [dBm] を独立に返す。"""
-    empty = {"low_dbm": None, "high_dbm": None}
-    if not rows or any(r["state"] not in ("below", "above", "uncertain") for r in rows):
-        return empty
-    x = [r["oma_dbm"] for r in rows]
-    if not all(isfinite(v) for v in x) or any(
-        abs(b - a - 0.1) > 1e-10 for a, b in zip(x, x[1:])
-    ):
-        return empty
-    good = [i for i, r in enumerate(rows) if r["state"] == "below"]
-    bad = [i for i, r in enumerate(rows) if r["state"] == "above"]
-    if not good or any(good[0] < i < good[-1] for i in bad):
-        return empty
-    left = [i for i in bad if i < good[0]]
-    right = [i for i in bad if i > good[-1]]
-    return {
-        "low_dbm": [x[left[-1]], x[good[0]]] if left else None,
-        "high_dbm": [x[good[-1]], x[right[0]]] if right else None,
-    }
-
-
-def compare_interval(
-    error: tuple[float, float], uncertainty: float, tolerance: float | None
-) -> str:
-    """同じ単位の符号付き誤差区間、追加の拡張不確かさ、両側許容幅による演習用判定。"""
-    lo, hi = error
-    if (
-        not all(isfinite(v) for v in (lo, hi, uncertainty))
-        or lo > hi
-        or uncertainty < 0
-    ):
-        raise ValueError("誤差区間または不確かさが不正です。")
-    if tolerance is None:
-        return "pending"
-    if not isfinite(tolerance) or tolerance <= 0:
-        raise ValueError("許容幅は正の有限値が必要です。")
-    if lo - uncertainty >= -tolerance and hi + uncertainty <= tolerance:
-        return "inside"
-    if lo - uncertainty > tolerance or hi + uncertainty < -tolerance:
-        return "outside"
-    return "pending"
-
-
 def observation(
-    pd: ob.TransportPD, power_w: float, rng: np.random.Generator
-) -> ob.TransportSample:
+    pd: ob.TransportPD,
+    power_w: float,
+    rng: np.random.Generator,
+    parent: ob.TransportSeries,
+    point_id: str,
+) -> ob.TransportObservation:
     """例 13 と同じ不確かさで DC [A] と負荷込み複素応答 [A/W] を合成する。"""
     op = ob.operating_point(power_w, pd)
     sigma_i = fit_demo.SIGMA_CURRENT_A
     sigma_re, sigma_im = fit_demo.SIGMA_REAL_A_PER_W, fit_demo.SIGMA_IMAG_A_PER_W
     current = op.photocurrent_a + rng.normal(0, sigma_i)
-    return ob.TransportSample(
-        bias_v=pd.conditions.bias_v,
+    return ob.TransportObservation(
+        parent=parent,
+        point_id=point_id,
+        dark_offset_a=0.0,
         average_power_w=power_w,
-        photocurrent_a=current,
+        total_current_a=current,
         sigma_current_a=sigma_i,
         responses=tuple(
             ob.TransportResponse(
@@ -116,6 +73,25 @@ def observation(
     )
 
 
+def series(name: str, role: str, conn: ob.Connection) -> ob.TransportSeries:
+    """指定した素子・電圧 [V]・負荷 [Ω] の合成系列に識別子を付ける。"""
+    key = f"{name}-{conn.bias_v:g}V-{conn.load_ohm:g}ohm"
+    return ob.TransportSeries(
+        protocol_id=PROTOCOL,
+        condition_id=key,
+        dataset_id="t12-synthetic",
+        run_id=key,
+        group_id=f"{name}-{conn.bias_v:g}V",
+        replicate_id="1",
+        branch_id="fixed-dark-0A",
+        calibration_id="synthetic-v1",
+        raw_id=key,
+        acquisition=ob.Acquisition(
+            device_id=name, source="synthetic", role=role, connection=conn
+        ),
+    )
+
+
 def record_run(
     tables: Tables,
     name: str,
@@ -123,7 +99,7 @@ def record_run(
     pd: ob.TransportPD,
     powers: tuple[float, ...],
     seed: int,
-) -> tuple[ob.Acquisition, list[ob.TransportSample]]:
+) -> ob.TransportRun:
     """光入力 [W] ごとの DC を 1 行、RF を周波数 [Hz] ごとに 1 行記録する。"""
     cfg = pd.conditions
     if not powers or len(set(powers)) != len(powers):
@@ -132,10 +108,11 @@ def record_run(
         raise ValueError("輸送校正用の合成表は固定暗電流 0 A 専用です。")
     conn = replace(EXPECTED, bias_v=cfg.bias_v, load_ohm=cfg.load_ohm)
     ob.TransportPDProvider(pd, conn)
-    run = f"{name}-{cfg.bias_v:g}V-{cfg.load_ohm:g}ohm"
+    parent = series(name, role, conn)
+    run = parent.run_id
     if any(r["run_id"] == run for r in tables["runs"]):
         raise ValueError("同じ測定系列を複数の用途に割り当てられません。")
-    acq = ob.Acquisition(device_id=name, source="synthetic", role=role, connection=conn)
+    acq = parent.acquisition
     if role == "calibration":
         if cfg.bias_v not in fit_demo.TRAIN_BIASES_V or cfg.load_ohm != 50:
             raise ValueError("校正計画外の電圧または負荷です。")
@@ -152,14 +129,25 @@ def record_run(
         )
     )
     rng = np.random.default_rng(seed)
-    samples = []
-    for w in powers:
-        row = observation(pd, w, rng)
+    points = []
+    raw = []
+    for i, w in enumerate(powers):
+        row = observation(pd, w, rng, parent, str(i))
+        raw.append(
+            (
+                w,
+                row.total_current_a,
+                [
+                    (h.frequency_hz, h.response_a_per_w.real, h.response_a_per_w.imag)
+                    for h in row.responses
+                ],
+            )
+        )
         key = dict(run_id=run, average_power_w=w)
         tables["dc"].append(
             dict(
                 **key,
-                total_current_a=row.photocurrent_a,
+                total_current_a=row.total_current_a,
                 dark_offset_a=0.0,
                 sigma_current_a=row.sigma_current_a,
             )
@@ -175,35 +163,144 @@ def record_run(
                     sigma_imag_a_per_w=h.sigma_imag_a_per_w,
                 )
             )
-        samples.append(row)
-    return acq, samples
+        points.append(row)
+    # 合成元ログの値だけをハッシュ化し、同じログの別名を識別する。
+    records = tuple(points)
+    raw_sha256 = sha256(json.dumps(raw, allow_nan=False).encode()).hexdigest()
+    return ob.TransportRun(
+        series=parent,
+        points=records,
+        correction_id=CORRECTION,
+        raw_sha256=raw_sha256,
+        record_sha256=ob.TransportRun.digest(records, CORRECTION, raw_sha256),
+    )
 
 
 def validation_metrics(
-    acq: ob.Acquisition, samples: list[ob.TransportSample], pd: ob.TransportPD
+    prediction: ob.FrozenTransportPrediction, runs: tuple[ob.TransportRun, ...]
 ) -> dict:
-    """凍結後の予測と検証観測の差 [A, A/W, 度] を集計する。"""
-    if acq.role != "validation" or not samples:
-        raise ValueError("検証用の観測が必要です。")
-    # TransportSample には負荷・波長・温度の列がないため系列の条件も照合する。
-    expected = replace(EXPECTED, load_ohm=pd.conditions.load_ohm)
-    expected.require_match(acq.connection)
-    ob.TransportPDProvider(pd, expected)
+    """未使用系列をすべて検査してから DC [A]・RF [A/W] の誤差を集計する。"""
+    saved = prediction.check_validation(runs)
+    if len({run.series.acquisition.connection.load_ohm for run in runs}) != len(runs):
+        raise ValueError("この演習では負荷 [Ω] ごとに検証系列が 1 つ必要です。")
+    return {
+        str(run.series.acquisition.connection.load_ohm): _metrics(
+            run, saved[run.series.condition_id]
+        )
+        for run in runs
+    }
+
+
+def _metrics(run: ob.TransportRun, predictions: list[dict]) -> dict:
+    by_power = {p["average_power_w"]: p for p in predictions}
     dc, complex_abs, phase = [], [], []
-    for sample in samples:
-        if sample.bias_v != pd.conditions.bias_v:
-            raise ValueError("検証系列と予測の電圧が一致しません。")
-        op = ob.operating_point(sample.average_power_w, pd)
-        dc.append(op.photocurrent_a - sample.photocurrent_a)
+    for sample in run.points:
+        point = by_power.get(sample.average_power_w)
+        if point is None:
+            continue
+        dc.append(
+            point["photocurrent_a"] - (sample.total_current_a - sample.dark_offset_a)
+        )
+        rf = {f: complex(*z) for f, z in point["rf"]}
         for h in sample.responses:
-            pred = ob.small_signal_response_a_per_w(h.frequency_hz, op, pd)
+            if h.frequency_hz not in rf:
+                continue
+            pred = rf[h.frequency_hz]
             complex_abs.append(abs(pred - h.response_a_per_w))
             z = pred * h.response_a_per_w.conjugate()
             phase.append(degrees(atan2(z.imag, z.real)))
     return dict(
-        dc_rmse_a=float(np.sqrt(np.mean(np.square(dc)))),
-        h_rmse_a_per_w=float(np.sqrt(np.mean(np.square(complex_abs)))),
-        max_abs_phase_deg=max(map(abs, phase)),
+        dc_rmse_a=float(np.sqrt(np.mean(np.square(dc)))) if dc else None,
+        h_rmse_a_per_w=float(np.sqrt(np.mean(np.square(complex_abs))))
+        if complex_abs
+        else None,
+        max_abs_phase_deg=max(map(abs, phase), default=None),
+    )
+
+
+def prediction_scope(name: str) -> ob.PDApplicability:
+    """例の光校正域 [W] と未使用の比較条件 [V, Ω, Hz] を手入力する。"""
+    support = ob.PowerDomain((ob.PowerInterval(10e-6, 1e-3),), knots_w=POWERS_W)
+    calibration = tuple(
+        ob.OperatingRange(
+            connection=replace(EXPECTED, bias_v=v),
+            frequency_hz=50e9,
+            level0=support,
+            level1=support,
+            average=support,
+            basis=f"{name}-{v:g}V-50ohm、輸送モデルで光入力を補間",
+        )
+        for v in (1.2, 1.8)
+    )
+    # 光範囲は両校正行で共通。比較側で追加の光制限は設けない。
+    plans = tuple(
+        ob.PredictionPlan(
+            reference=calibration[0],
+            er_db=ER_DB,
+            rx=RX,
+            target=ob.OperatingRange(
+                connection=replace(EXPECTED, load_ohm=load),
+                frequency_hz=50e9,
+                level0=ob.PowerDomain(),
+                level1=ob.PowerDomain(),
+                average=ob.PowerDomain(),
+                basis="1.2・1.8 V 間の固定係数予測、負荷込み回路で比較",
+            ),
+        )
+        for load in (50, 75)
+    )
+    return ob.PDApplicability(
+        model_id=name,
+        revision="example21-v1",
+        branch_id="fixed-dark-0A",
+        source="synthetic",
+        calibration=calibration,
+        predictions=plans,
+    )
+
+
+def transport_protocol(name: str) -> ob.TransportProtocol:
+    """合成データの生成前に期待接続、校正群と未使用群、比較域 [W] を固定する。"""
+    scope = prediction_scope(name)
+    plans = []
+    for row in scope.calibration:
+        plans.append(
+            ob.TransportRunPlan(
+                expected=series(name, "calibration", row.connection),
+                powers_w=POWERS_W,
+                frequencies_hz=FREQUENCIES_HZ,
+                scope=row,
+                correction_id=CORRECTION,
+            )
+        )
+    for prediction in scope.predictions:
+        target = prediction.target
+        plans.append(
+            ob.TransportRunPlan(
+                expected=series(name, "validation", target.connection),
+                powers_w=VALIDATION_W,
+                frequencies_hz=FREQUENCIES_HZ,
+                scope=target,
+                correction_id=CORRECTION,
+                holdout_axis="bias_v"
+                if target.connection.load_ohm == 50
+                else "load_ohm",
+                reference_id=series(
+                    name, "calibration", prediction.reference.connection
+                ).condition_id,
+            )
+        )
+    return ob.TransportProtocol(
+        protocol_id=PROTOCOL,
+        device_id=name,
+        model_id=f"transport-{name}",
+        revision=scope.revision,
+        branch_id=scope.branch_id,
+        source=scope.source,
+        conditions=fit_demo.CONDITIONS,
+        plans=tuple(plans),
+        er_db=ER_DB,
+        rx=RX,
     )
 
 
@@ -227,55 +324,83 @@ def window(pd: ob.TransportPD) -> tuple[float, float]:
     return span.lower_dbm, span.upper_dbm
 
 
+def ber_plan(name: str) -> ob.BERPlan:
+    """未使用の 50 Ω 系列に別の BER ログと 0.1 dB 刻みの掃引を登録する。"""
+    parent = series(name, "validation", EXPECTED)
+    log_id = parent.run_id + "-ber"
+    return ob.BERPlan(
+        prediction_id=f"t12-{name}-v1",
+        criterion_revision="demo-v1",
+        series=replace(parent, run_id=log_id, raw_id=log_id),
+        target_ber=TARGET,
+        grid_dbm=GRID_DBM,
+        bits=BITS,
+        alpha=ALPHA,
+    )
+
+
 def ber_trial(
     tables: Tables,
     name: str,
     truth: ob.TransportPD,
-    estimate: ob.TransportPD,
+    prediction: ob.FrozenTransportPrediction,
     seed: int,
 ) -> dict:
-    """独立ビットの疑似計数と固定した予測を比較。実際の波形や符号列は生成しない。"""
-    true_lo, true_hi = window(truth)
-    pred_lo, pred_hi = window(estimate)
+    """独立ビットの疑似計数と保存済みの予測を比較。実際の波形や符号列は生成しない。"""
+    if prediction.protocol.source != "synthetic" or prediction.plan != ber_plan(name):
+        raise ValueError("合成試料と予測対象が一致しません。")
+    ber = prediction.ber
+    span = ber["intervals"][0] if len(ber["intervals"]) == 1 else {}
     rng = np.random.default_rng(seed)
-    rows = []
     sweep = ob.receiver_sweep_oma(
         GRID_DBM, ER_DB, ob.TransportPDProvider(truth, EXPECTED), RX, expected=EXPECTED
     )
-    for pt in sweep:
-        errors = int(rng.binomial(BITS, pt.result.ber))
-        lo, hi = count_interval(errors, BITS, len(GRID_DBM))
-        state = "below" if hi <= TARGET else "above" if lo > TARGET else "uncertain"
+    counts = tuple(
+        (pt.oma_dbm, BITS, int(rng.binomial(BITS, pt.result.ber))) for pt in sweep
+    )
+    raw = sha256(json.dumps(counts).encode()).hexdigest()
+    parent = prediction.plan.series
+    observation = ob.BERObservation(
+        series=parent,
+        er_db=ER_DB,
+        rx=RX,
+        prediction_sha256=prediction.sha256,
+        counts=counts,
+        raw_sha256=raw,
+        record_sha256=ob.BERObservation.digest(
+            parent, prediction.sha256, counts, raw, er_db=ER_DB, rx=RX
+        ),
+    )
+    comparison = prediction.compare_ber(observation)
+    rows = comparison.pop("rows")
+    for pt, row in zip(sweep, rows, strict=True):
         levels = pt.case.levels
-        covered = min(POWERS_W) <= levels.p0_w and levels.p1_w <= max(POWERS_W)
-        rows.append(
+        tables["ber"].append(
             dict(
                 device_id=name,
                 role="validation",
                 oma_dbm=pt.oma_dbm,
                 p0_w=levels.p0_w,
                 p1_w=levels.p1_w,
-                bits=BITS,
-                errors=errors,
-                lower_ber=lo,
-                upper_ber=hi,
-                state=state,
-                in_power_range=covered,
             )
+            | row
         )
-    tables["ber"].extend(rows)
-    supported = brackets([r for r in rows if r["in_power_range"]])
-    interval = supported["low_dbm"]
-    error = None if interval is None else [pred_lo - interval[1], pred_lo - interval[0]]
     return dict(
         seed=seed,
-        truth_dbm=[true_lo, true_hi],
-        pred_dbm=[pred_lo, pred_hi],
+        truth_dbm=list(window(truth)),
+        observation_sha256=observation.record_sha256,
+        raw_sha256=observation.raw_sha256,
+        validation_status=ber["status"],
+        validation_lower_dbm=span.get("lower_dbm"),
+        validation_lower_reasons=span.get("lower_reasons"),
+        validation_upper_dbm=span.get("upper_dbm"),
+        validation_upper_reasons=span.get("upper_reasons"),
+        design_high_dbm=ber["design_high_dbm"],
+        provenance_reasons=ber["provenance_reasons"],
         simulated_brackets=brackets(rows),
-        in_range_brackets=supported,
-        low_error_interval_db=error,
         zero_error_points=sum(r["errors"] == 0 for r in rows),
         uncertain_points=sum(r["state"] == "uncertain" for r in rows),
+        **comparison,
     )
 
 
@@ -386,7 +511,16 @@ def tone_trial(tables: Tables, name: str, truth: ob.TransportPD) -> float:
     return float(max(abs(x - y) for x, y in zip(recovered, (0.5, 1, 1.5), strict=True)))
 
 
-def rehearse() -> tuple[Tables, dict]:
+def rehearse(output: Path | None = None) -> tuple[Tables, dict]:
+    """新規出力先または一時ディレクトリで予測の保存と独立した読出しを試す。"""
+    if output is not None:
+        output.mkdir(parents=True, exist_ok=False)
+        return _rehearse(output)
+    with TemporaryDirectory() as tmp:
+        return _rehearse(Path(tmp))
+
+
+def _rehearse(output: Path) -> tuple[Tables, dict]:
     """校正を先に完了し、検証観測を予測器に渡さずに集計する。"""
     tables: Tables = {
         key: [] for key in ("runs", "dc", "rf", "dark", "psd", "tone", "ber")
@@ -414,19 +548,45 @@ def rehearse() -> tuple[Tables, dict]:
     for geometry_fit in (low, high):
         for s in geometry_fit.samples:
             tables["dark"].append(asdict(s) | asdict(s.geometry))
-    for i, (name, truth) in enumerate(fit_demo.demo.devices().items()):
+    devices = fit_demo.demo.devices()
+    frozen = {}
+    for i, (name, truth) in enumerate(devices.items()):
+        device_tables = {"runs": [], "dc": [], "rf": []}
         seed = 2100 + 100 * i
+        protocol = transport_protocol(name)
         training = []
         for j, v in enumerate((1.2, 1.8)):
             at_bias = replace(truth, conditions=replace(truth.conditions, bias_v=v))
-            acq, samples = record_run(
-                tables, name, "calibration", at_bias, POWERS_W, seed + j
+            training.append(
+                record_run(
+                    device_tables, name, "calibration", at_bias, POWERS_W, seed + j
+                )
             )
-            acq.require_calibration()
-            training.extend(samples)
-        fit = ob.fit_transport_pd(training, fit_demo.starting_devices())
-        if fit.rank != len(fit.parameter_names):
-            raise RuntimeError("輸送係数のランク不足。")
+        calibration = ob.TransportCalibration(
+            protocol=protocol,
+            runs=tuple(training),
+            initial_pds=tuple(fit_demo.starting_devices()),
+        )
+        plan = ber_plan(name)
+        path = output / f"prediction-{name}.json"
+        pin = ob.write_transport_prediction(path, calibration, plan)
+        # 校正外を含む参考解は検証用の予測値・誤差と分ける。
+        reference = window(calibration.provider(plan.series.condition_id).pd)
+        frozen[name] = device_tables, calibration.fit, reference, pin
+
+    # 観測を開く前に予測ファイルごとの照合値を別に記録する。
+    with (output / "predictions.sha256").open("x", encoding="ascii") as manifest:
+        for name, (_, _, _, pin) in frozen.items():
+            manifest.write(f"{pin}  prediction-{name}.json\n")
+
+    # 両素子の予測を固定してから未使用系列を開く。
+    for i, (name, truth) in enumerate(devices.items()):
+        seed = 2100 + 100 * i
+        device_tables, fit, reference, pin = frozen[name]
+        path = output / f"prediction-{name}.json"
+        prediction = ob.read_transport_prediction(
+            path, pin, transport_protocol(name), ber_plan(name)
+        )
         estimate = fit.pd
         model = ob.DarkCurrentModel.from_fits(
             low,
@@ -434,23 +594,23 @@ def rehearse() -> tuple[Tables, dict]:
             dark_demo.geometry(name, 24, 20),
             source="synthetic dark calibration",
         )
-        metrics = {}
+        held = []
         for j, load in enumerate((50, 75)):
             ref = replace(truth, conditions=replace(truth.conditions, load_ohm=load))
-            pred = replace(
-                estimate, conditions=replace(estimate.conditions, load_ohm=load)
+            held.append(
+                record_run(
+                    device_tables, name, "validation", ref, VALIDATION_W, seed + 10 + j
+                )
             )
-            acq, held = record_run(
-                tables,
-                name,
-                "validation",
-                ref,
-                tuple(i * 20e-6 for i in range(1, 51)),
-                seed + 10 + j,
-            )
-            metrics[str(load)] = validation_metrics(acq, held, pred)
+        for key, rows in device_tables.items():
+            tables[key].extend(rows)
+        metrics = validation_metrics(prediction, tuple(held))
         check = fit_demo.validate(truth, estimate)
         summary["devices"][name] = dict(
+            prediction_id=prediction.plan.prediction_id,
+            prediction_file=path.name,
+            prediction_sha256=pin,
+            validation_records={run.series.run_id: run.record_sha256 for run in held},
             frozen_pd=asdict(estimate),
             frozen_dark_model=asdict(model),
             rank=fit.rank,
@@ -460,7 +620,8 @@ def rehearse() -> tuple[Tables, dict]:
             max_bandwidth_error_hz=float(np.max(np.abs(check.bandwidth_error_hz))),
             dark=dark_trial(tables, name, truth, estimate, model),
             tone_max_conversion_error_db=tone_trial(tables, name, truth),
-            ber=ber_trial(tables, name, truth, estimate, seed + 20),
+            ber=ber_trial(tables, name, truth, prediction, seed + 20)
+            | {"pred_dbm": list(reference)},
         )
     for row in tables["dark"]:
         del row["geometry"]
@@ -472,7 +633,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="合成データの新規出力フォルダ")
     args = parser.parse_args()
-    tables, summary = rehearse()
+    tables, summary = rehearse(args.out)
     print("T12 合成演習。実機精度の判定は保留。")
     for name, item in summary["devices"].items():
         print(
@@ -487,11 +648,18 @@ def main() -> None:
             f"  モデル両端 {ber['pred_dbm'][0]:.6f}、{ber['pred_dbm'][1]:.6f} dBm（高側は校正範囲外）"
         )
         print(
+            f"  検証用の予測上端 {ber['validation_upper_dbm']:.6f} dBm"
+            f"（{', '.join(ber['validation_upper_reasons'])}）"
+        )
+        print(
+            f"  設計用 H [dBm] {ber['design_high_dbm']}"
+            f"（出典による保留理由 {', '.join(ber['provenance_reasons'])}）"
+        )
+        print(
             f"  模擬計数の感度側 {ber['in_range_brackets']['low_dbm']} dBm、高側 {ber['simulated_brackets']['high_dbm']} dBm（演習専用）"
         )
     print("未校正の 330 K と高入力側は保留。有限正弦波は換算のみ確認。")
     if args.out is not None:
-        args.out.mkdir(parents=True, exist_ok=False)
         for name, rows in tables.items():
             with (args.out / f"{name}.csv").open(
                 "x", encoding="utf-8", newline=""

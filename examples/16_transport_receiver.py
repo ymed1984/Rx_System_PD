@@ -16,6 +16,7 @@ from oma_ber import (
     TransportPDProvider,
     dbm_to_watt,
     evaluate_receiver,
+    static_p1_diagnostics,
 )
 
 # RX 側の仕様。例 12 にない基準面、回路 ID、温度は合成例の仮定。
@@ -67,6 +68,19 @@ def main() -> None:
                 f"判定差 {r.effective_delta_i_a * 1e6:.6f} µA"
             )
             print(f"  しきい値 {r.threshold_a * 1e6:.6f} µA、Q {r.q_rx:.6f}、BER {ber}")
+            if trial is oma_trial:
+                diag = static_p1_diagnostics(
+                    case.levels, provider, expected=EXPECTED, frequency_hz=50e9
+                )
+                pc_w = diag.pd_range.static_p1_w
+                margin_db = diag.static_p1_margin_db
+                if pc_w is None or margin_db is None:
+                    print(f"  静的 1 dB 点　{diag.pd_range.static_p1_status}")
+                else:
+                    print(
+                        f"  静的 1 dB 点 {pc_w * 1e3:.6f} mW、"
+                        f"光 1 の余裕 {margin_db:+.6f} dB"
+                    )
 
         # 輸送係数はそのままに DC 経路だけを変更し、低周波での適用限界を確認する。
         altered = replace(pd, conditions=replace(config, dc_path_resistance_ohm=500))

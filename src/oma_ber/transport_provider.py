@@ -24,7 +24,7 @@ from oma_ber.transport import (
     TransportPD,
     _calibration_edge,
     _power_ceiling_w,
-    _static_p1_w,
+    _static_p1_reference,
     operating_point,
 )
 from oma_ber.transport_rf import small_signal_response_a_per_w, transport_bandwidth_hz
@@ -111,13 +111,16 @@ class TransportPDProvider:
                 upper_reason="calibration" if calibrated else "physical_limit",
             )
             domain = PowerDomain((edge,))
+        pc_w, absence = _static_p1_reference(self.pd)
         return PDRange(
             level0=domain,
             level1=domain,
             average=domain if frequency_hz is not None else PowerDomain(),
             max_level1_power_w=self.max_level1_power_w,
             max_average_power_w=self.max_average_power_w,
-            static_p1_w=_static_p1_w(self.pd),
+            static_p1_w=pc_w,
+            static_p1_source="transport_dc",
+            static_p1_absence=absence,
         )
 
     def _point(self, power_w: float, stage: str) -> OperatingPoint:

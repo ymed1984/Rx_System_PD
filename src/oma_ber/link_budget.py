@@ -14,12 +14,21 @@ from oma_ber.modulation import (
 from oma_ber.units import db_to_linear
 
 
+def _require_source(source_id: str | None, source_revision: str | None) -> None:
+    for name, value in (("source_id", source_id), ("source_revision", source_revision)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a nonempty optical source identifier.")
+
+
 @dataclass(frozen=True, kw_only=True)
 class OpticalInput:
     """Record one physical input pair [W, dB], its plane and test purpose.
 
-    Only TX inputs may specify common physical losses [dB]. Background [W]
-    is added at the PD. The resulting levels are always at the PD plane.
+    Only TX inputs may specify common physical losses [dB]. At the PD,
+    signal_levels are the received signal [W] after loss. levels include
+    the same constant background [W] added to both signal levels.
+    Identify the expected source and its operating revision together when
+    using a current PSD that includes RIN.
     """
 
     source_plane: Literal["tx", "pd"]
@@ -31,6 +40,9 @@ class OpticalInput:
     average_power_w: float | None = None
     losses_db: tuple[float, ...] = ()
     background_power_w: float = 0.0
+    source_id: str | None = None
+    source_revision: str | None = None
+    signal_levels: NRZLevels = field(init=False)
     levels: NRZLevels = field(init=False)
 
     def __post_init__(self) -> None:
@@ -38,6 +50,8 @@ class OpticalInput:
             raise ValueError("source_plane must be physical 'tx' or 'pd'.")
         if not isinstance(self.purpose, str) or not self.purpose.strip():
             raise ValueError("purpose must describe the input case.")
+        if self.source_id is not None or self.source_revision is not None:
+            _require_source(self.source_id, self.source_revision)
         if not isinstance(self.losses_db, tuple):
             raise ValueError("losses_db must be a tuple of physical losses [dB].")
         if self.source_plane == "pd" and self.losses_db:
@@ -49,34 +63,38 @@ class OpticalInput:
             if power is not None:
                 require_positive(power, f"{name} [W]")
         require_non_negative(self.background_power_w, "background_power_w [W]")
-        object.__setattr__(self, "levels", _pd_levels(self))
+        # Keep the signal before summation. Subtracting a large background
+        # from rounded total powers could lose the signal used for RIN.
+        signal = _signal_levels(self)
+        object.__setattr__(self, "signal_levels", signal)
+        total = signal
+        if self.background_power_w:
+            total = _levels_from_powers(
+                signal.p0_w + self.background_power_w,
+                signal.p1_w + self.background_power_w,
+                signal.oma_w,
+            )
+        object.__setattr__(self, "levels", total)
 
 
-def _pd_levels(spec: OpticalInput) -> NRZLevels:
-    """Apply physical loss once and preserve the swing when adding background."""
+def _signal_levels(spec: OpticalInput) -> NRZLevels:
+    """Apply common physical loss once to the specified input pair [W, dB]."""
     transmission = db_to_linear(-sum(spec.losses_db))
     match spec.oma_w, spec.er_db, spec.p0_w, spec.p1_w, spec.average_power_w:
         case oma, er, None, None, None if oma is not None and er is not None:
-            levels = nrz_levels_from_oma_er(oma * transmission, er)
+            return nrz_levels_from_oma_er(oma * transmission, er)
         case None, None, p0, p1, None if p0 is not None and p1 is not None:
-            levels = _levels_from_powers(
+            return _levels_from_powers(
                 p0 * transmission, p1 * transmission, (p1 - p0) * transmission
             )
         case None, er, None, None, avg if er is not None and avg is not None:
-            levels = nrz_levels_from_average_er(avg * transmission, er)
+            return nrz_levels_from_average_er(avg * transmission, er)
         case None, er, None, p1, None if er is not None and p1 is not None:
-            levels = nrz_levels_from_p1_er(p1 * transmission, er)
+            return nrz_levels_from_p1_er(p1 * transmission, er)
         case _:
             raise ValueError(
                 "Specify one pair: p0_w and p1_w [W], or er_db [dB] with exactly one of oma_w, average_power_w, p1_w [W]."
             )
-    if spec.background_power_w == 0:
-        return levels
-    return _levels_from_powers(
-        levels.p0_w + spec.background_power_w,
-        levels.p1_w + spec.background_power_w,
-        levels.oma_w,
-    )
 
 
 def pd_input_oma_dbm(

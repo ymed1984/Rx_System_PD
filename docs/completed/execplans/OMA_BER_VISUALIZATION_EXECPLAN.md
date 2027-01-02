@@ -1,5 +1,7 @@
 # OMA-to-BER Visualization ExecPlan
 
+> **完了資料**　作成時の記録です。現在の実装状況は [実装と試験の一覧](../../execplans/OMA_BER_THREE_LAYER_EXECPLAN.md#revision-v06)、移動前の場所は [完了資料一覧](../README.md) を参照してください。
+
 ## Purpose
 
 Add plotting and visualization scripts for the existing NRZ/OOK scalar Gaussian OMA-to-BER MVP.

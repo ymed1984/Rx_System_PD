@@ -7,7 +7,7 @@ from typing import Any, Literal
 import numpy as np
 
 from oma_ber._oma_domain import SearchInterval, _join, _segments
-from oma_ber._oma_solver import _Unresolved, _grid, _windows
+from oma_ber._oma_solver import _Unresolved, _grid, _validate_target_ber, _windows
 from oma_ber._validation import require_finite
 from oma_ber.bandwidth import effective_bandwidth_hz, nrz_bandwidth_gain
 from oma_ber.modulation import nrz_levels_from_oma_er
@@ -184,11 +184,9 @@ def _search_oma(
     oma_dbm_max: float,
     limit_to_saturation: bool,
 ) -> tuple[list[OMAInterval], float | None]:
-    require_finite(target_ber, "target_ber")
+    _validate_target_ber(target_ber)
     require_finite(oma_dbm_min, "oma_dbm_min")
     require_finite(oma_dbm_max, "oma_dbm_max")
-    if not 0 < target_ber < 0.5:
-        raise ValueError("target_ber must be between 0 and 0.5.")
     if oma_dbm_min >= oma_dbm_max:
         raise ValueError("oma_dbm_min must be smaller than oma_dbm_max.")
 
@@ -267,6 +265,7 @@ def oma_intervals_dbm(
 ) -> list[OMAInterval]:
     """Return PD-input OMA intervals in dBm meeting BER and ratings at ER in dB.
 
+    Require 1e-290 <= target_ber < 0.5 before any OMA evaluation.
     A PD bandwidth curve limits the search to its calibrated power range.
     An empty list indicates no solution in the search range. Select
     limit_to_saturation to also require P1 at or below the static 1 dB point.
@@ -289,6 +288,7 @@ def required_oma_dbm(
 ) -> float:
     """Find the lowest PD-input OMA in dBm meeting BER and ratings at ER in dB.
 
+    Require 1e-290 <= target_ber < 0.5 before any OMA evaluation.
     Return the lower bound if it already meets the target. Raise ValueError
     if there is no feasible OMA within the search and calibration ranges. Select
     limit_to_saturation to also require P1 at or below the static 1 dB point.

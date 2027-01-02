@@ -1,13 +1,17 @@
-"""Independent Level 2 fixtures from the two synthetic verification cases."""
+"""Shared synthetic transport and terminal-table fixtures."""
 
 import pytest
 
 from oma_ber import (
     Acquisition,
     Connection,
+    MeasuredPDProvider,
+    TerminalSample,
     TransportConditions,
     TransportPD,
     TransportTargets,
+    dbm_to_watt,
+    nrz_levels_from_oma_er,
 )
 
 
@@ -65,5 +69,35 @@ def acquisition() -> Acquisition:
             load_ohm=50,
             temperature_k=300,
             wavelength_m=1550e-9,
+        ),
+    )
+
+
+@pytest.fixture
+def r07_table(acquisition: Acquisition) -> MeasuredPDProvider:
+    """R07/R10 table at ER 6 dB with linear DC [1 A/W] and a null at −10 dBm."""
+
+    def average_w(oma_dbm: float) -> float:
+        return nrz_levels_from_oma_er(dbm_to_watt(oma_dbm), 6).pavg_w
+
+    return MeasuredPDProvider(
+        acquisition=acquisition,
+        dc_kind="terminal_fixed_dark",
+        rf_kind="loaded_absolute",
+        frequencies_hz=(50e9,),
+        samples=tuple(
+            TerminalSample(
+                optical_power_w=w,
+                total_current_a=w,
+                dc_slope_a_per_w=1.0,
+                response_a_per_w=(h,),
+            )
+            for w, h in (
+                (0, 0.8 + 0j),
+                (average_w(-11), 0.8 + 0j),
+                (average_w(-10), 0j),
+                (average_w(-9), 0.8 + 0j),
+                (1e-3, 0.8 + 0j),
+            )
         ),
     )

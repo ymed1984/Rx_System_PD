@@ -124,6 +124,9 @@ def fit_transport_pd(
 ) -> TransportFit:
     """Fit shared PIN parameters to DC [A] and complex response [A/W] vs W and V.
 
+    This numerical API cannot verify the source or split of detached samples.
+    Use TransportCalibration for parent-linked, registered runs.
+
     Each starting PD must share geometry, circuit, velocity law, reference
     conditions and fixed parameters. Only bias_v varies between samples.
     Select any positive subset of extraction_length_m, loss_rate_per_s,

@@ -97,6 +97,8 @@ r_{\rm Im}(f)=\frac{\Im(H_{\rm pred}-H_{\rm obs})}{\sigma_{\rm Im}}.
 
 ## 4. 校正 API と実測に移るときの注意
 
+[例 13](../examples/13_fit_pd_transport.py) は `fit_transport_pd` で係数の識別性と未使用条件での誤差を調べる。実測の出典や設計用 H を確認するには追加の記録が必要になる。[例 21](../examples/21_t12_validation.py) では `TransportCalibration` で登録条件と親系列を照合し、予測を保存してから未使用系列と比較する。両例とも合成データを使う。[校正から予測の照合まで](RECEIVER_GUIDE.md#evidence) と [実測開始条件](T12_MEASUREMENT_VALIDATION.md#readiness) を参照。
+
 - `TransportResponse` に周波数 [Hz]、絶対複素応答 [A/W]、実部・虚部それぞれの標準不確かさ [A/W] を与える。各入力で正規化した S21 からは絶対利得の低下を復元できない。
 - `TransportSample` に逆バイアスの大きさ [V]、平均光入力 [W]、暗電流補正後の DC 電流とその標準不確かさ [A]、一連の `responses` をまとめる。バイアスと入力の組ごとに 1 件とする。
 - `fit_transport_pd(samples, initial_pds)` が返す `pd` は最良解で、初期条件の基準バイアスを保持する。`trials` に各初期値の解と失敗理由、`singular_values` と `rank` に局所感度の情報を返す。数値ランクの閾値は最大特異値の $\sqrt{\epsilon_{\rm float}}$ 倍。全試行が失敗すると `RuntimeError` を送出する。

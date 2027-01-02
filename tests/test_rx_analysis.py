@@ -1,11 +1,13 @@
 """Three-layer plan T03–T07, static PD and independent white sources."""
 
+from collections.abc import Callable
 from dataclasses import astuple, replace
 from importlib import import_module
 from math import erfc, sqrt
 from pathlib import Path
 
 import pytest
+from scipy.optimize import brentq
 
 import oma_ber as ob
 
@@ -34,6 +36,188 @@ NO_RATE = replace(RX, symbol_rate_baud=None)
 LEVELS = ob.nrz_levels_from_oma_er(ob.dbm_to_watt(-8.0), 6.0)
 PROVIDER = ob.StaticPDProvider(PD, connection())
 CASE = PROVIDER.evaluate(LEVELS, frequency_hz=50e9)
+
+
+def _r05_case(oma_dbm: float, background_w: float = 100e-6) -> ob.PDCase:
+    """Vary TX OMA [dBm] at fixed TX ER [dB] and constant background [W]."""
+    trial = ob.OpticalInput(
+        source_plane="tx",
+        purpose="R05",
+        oma_w=ob.dbm_to_watt(oma_dbm),
+        er_db=6.0,
+        background_power_w=background_w,
+    )
+    linear = ob.StaticPDProvider(ob.Photodiode(0.9, 1e-9, 80e9), connection())
+    return linear.evaluate(trial, frequency_hz=50e9)
+
+
+def _r05_total(oma_dbm: float) -> float:
+    return ob.evaluate_receiver(_r05_case(oma_dbm), RX, expected=EXPECTED).ber
+
+
+def _r05_signal(oma_dbm: float) -> float:
+    # The transmitter fluctuates, the added background is constant.
+    return ob.evaluate_receiver(
+        _r05_case(oma_dbm), RX, expected=EXPECTED, rin_reference="signal"
+    ).ber
+
+
+def _r05_lower(ber: Callable[[float], float]) -> float:
+    # Local sensitivity crossing only. The ER at the PD varies with OMA.
+    return brentq(lambda x: ber(x) - 1e-12, -14, -12)
+
+
+def test_t07a_existing_total_rin_reference() -> None:
+    assert _r05_total(-13) == pytest.approx(4.671900e-12, rel=2e-7, abs=0)
+    assert _r05_lower(_r05_total) == pytest.approx(-12.852597, abs=5e-7)
+
+
+def test_t07a_constant_background_signal_only_ber() -> None:
+    assert _r05_signal(-13) == pytest.approx(4.036109e-13, rel=2e-7, abs=0)
+    assert _r05_signal(-13) < 1e-12 < _r05_total(-13)
+
+
+def test_t07a_fixed_tx_er_sensitivity_shift() -> None:
+    signal = _r05_lower(_r05_signal)
+    assert signal == pytest.approx(-13.081156, abs=5e-7)
+    assert _r05_lower(_r05_total) - signal == pytest.approx(0.228559, abs=1e-6)
+
+
+def test_t04a_signal_only_rin_preserves_total_photo_shot() -> None:
+    case = _r05_case(-13)
+    budget = ob.receiver_noise_budget(
+        case, RX, expected=EXPECTED, rin_reference="signal"
+    )
+    signal = ob.nrz_levels_from_oma_er(ob.dbm_to_watt(-13), 6)
+    for level, terms, ps in (
+        (case.level0, budget.level0, signal.p0_w),
+        (case.level1, budget.level1, signal.p1_w),
+    ):
+        current = 0.9 * (ps + 100e-6)
+        assert level.photocurrent_a == pytest.approx(current, rel=1e-12, abs=0)
+        assert terms.photo_shot_rms_a == pytest.approx(
+            sqrt(2 * ob.Q_E * current * 50e9), rel=1e-12, abs=0
+        )
+        assert terms.rin_rms_a == pytest.approx(
+            0.9 * ps * sqrt(1e-15 * 50e9), rel=1e-12, abs=0
+        )
+
+
+def test_t07a_zero_background_and_legacy_total() -> None:
+    for background in (0.0, 100e-6):
+        case = _r05_case(-13, background)
+        implicit = ob.evaluate_receiver(case, RX, expected=EXPECTED)
+        total = ob.evaluate_receiver(case, RX, expected=EXPECTED, rin_reference="total")
+        assert implicit == total
+        assert total.noise_budget.rin_reference == "total"
+        assert total == ob.evaluate_receiver(
+            replace(case, optical_input=None), RX, expected=EXPECTED
+        )
+        signal = ob.evaluate_receiver(
+            case, RX, expected=EXPECTED, rin_reference="signal"
+        )
+        assert signal.noise_budget.rin_reference == "signal"
+        assert signal.noise_budget == ob.receiver_noise_budget(
+            case, RX, expected=EXPECTED, rin_reference="signal"
+        )
+        if background == 0:
+            assert signal.noise_budget.level0 == total.noise_budget.level0
+            assert signal.noise_budget.level1 == total.noise_budget.level1
+            assert signal.threshold_a == total.threshold_a
+            assert signal.ber == total.ber
+        else:
+            assert signal.ber < total.ber
+
+
+@pytest.mark.parametrize("provider_kind", ["static", "transport", "table"])
+def test_t04a_local_slope_at_total_power_only_rin_multiplier_changes(
+    provider_kind, acquisition, transport_pd, r07_table
+) -> None:
+    expected = acquisition.connection
+    provider = {
+        "static": ob.StaticPDProvider(PD, expected),
+        "transport": ob.TransportPDProvider(transport_pd, expected),
+        "table": r07_table,
+    }[provider_kind]
+    trial = ob.OpticalInput(
+        source_plane="tx",
+        purpose="loss before background",
+        p0_w=100e-6,
+        p1_w=400e-6,
+        losses_db=(3,),
+        background_power_w=100e-6,
+    )
+    case = provider.evaluate(trial, frequency_hz=50e9)
+    assert case.optical_input is trial
+    assert replace(case, optical_input=None) == provider.evaluate(
+        trial.levels, frequency_hz=50e9
+    )
+    total = ob.evaluate_receiver(case, RX, expected=expected)
+    signal = ob.evaluate_receiver(case, RX, expected=expected, rin_reference="signal")
+    assert signal.effective_delta_i_a == total.effective_delta_i_a
+    assert signal.mu0_a == total.mu0_a and signal.mu1_a == total.mu1_a
+    relative_rms = sqrt(1e-15 * 50e9)
+    for name, power in (("level0", 100e-6), ("level1", 400e-6)):
+        point = getattr(case, name)
+        slope = point.differential_responsivity_a_per_w
+        ps = power * 10**-0.3
+        assert point.optical_power_w == pytest.approx(ps + 100e-6, rel=1e-12, abs=0)
+        a = getattr(total.noise_budget, name)
+        b = getattr(signal.noise_budget, name)
+        assert replace(b, rin_rms_a=a.rin_rms_a) == a
+        assert a.rin_rms_a == pytest.approx(
+            slope * (ps + 100e-6) * relative_rms, rel=1e-12, abs=0
+        )
+        assert b.rin_rms_a == pytest.approx(slope * ps * relative_rms, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("rin_db_per_hz", [None, 0.0, -150.0])
+def test_t04a_equal_total_powers_can_have_different_signal_powers(
+    rin_db_per_hz,
+) -> None:
+    # Binary fractions make the two summed optical pairs exactly identical.
+    unit = 2**-14
+    rx = replace(RX, rin_db_per_hz=rin_db_per_hz)
+    direct = ob.OpticalInput(
+        source_plane="pd", purpose="all signal", p0_w=2 * unit, p1_w=5 * unit
+    )
+    mixed = replace(
+        direct,
+        purpose="constant background",
+        p0_w=unit,
+        p1_w=4 * unit,
+        background_power_w=unit,
+    )
+    assert direct.levels == mixed.levels
+    a, b = (PROVIDER.evaluate(trial) for trial in (direct, mixed))
+    total = ob.receiver_noise_budget(a, rx, expected=EXPECTED)
+    assert ob.receiver_noise_budget(b, rx, expected=EXPECTED) == total
+    budget = ob.receiver_noise_budget(b, rx, expected=EXPECTED, rin_reference="signal")
+    for name, ratio in (("level0", 0.5), ("level1", 0.8)):
+        original = getattr(total, name).rin_rms_a
+        limited = getattr(budget, name).rin_rms_a
+        if rin_db_per_hz is None:
+            assert original == limited == 0
+        else:
+            assert original > 0
+            assert limited == pytest.approx(original * ratio, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("evaluate", [ob.receiver_noise_budget, ob.evaluate_receiver])
+def test_t04a_unknown_split_or_reference_is_rejected(evaluate) -> None:
+    case = _r05_case(-13)
+    with pytest.raises(ValueError, match="OpticalInput"):
+        evaluate(
+            replace(case, optical_input=None),
+            RX,
+            expected=EXPECTED,
+            rin_reference="signal",
+        )
+    for invalid in (None, "unknown", "tx", False):
+        with pytest.raises(ValueError, match="rin_reference"):
+            evaluate(case, RX, expected=EXPECTED, rin_reference=invalid)
+    with pytest.raises(ValueError, match="optical_input"):
+        replace(case, optical_input=replace(case.optical_input, background_power_w=0))
 
 
 def test_t03_hand_entered_linear_case_and_provider_give_equal_results() -> None:
@@ -423,3 +607,5 @@ def test_example_15(
     assert "20 pA/√Hz  暗雑音 4.003 nA RMS" in output
     assert "BER 1.493584e-36" in output
     assert "4 nA  暗雑音 8.005 nA RMS" in output
+    assert "総光基準  BER 4.671900e-12" in output
+    assert "送信光基準  BER 4.036109e-13" in output

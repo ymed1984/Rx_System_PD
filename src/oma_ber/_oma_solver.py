@@ -7,11 +7,44 @@ import numpy as np
 from scipy.optimize import bisect, brentq, minimize_scalar
 
 from oma_ber._oma_domain import SearchInterval
+from oma_ber._validation import require_scalar
 
 _ROOT_DB = 1e-14
 _EXTREMUM_DB = 1e-10
 _MAX_ITER = 100
 _OPEN_OFFSET_DB = 1e-10
+_BER_ROOT_RTOL = 1e-6
+# At this floor even the 1e-12 equality tolerance is 1e-302, well above
+# the binary64 normal minimum. See the two-tail checks in T07b and T09d.
+_MIN_TARGET_BER = 1e-290
+
+
+def _validate_target_ber(target_ber: float) -> None:
+    """Check the target before any PD evaluation, including legacy searches."""
+    require_scalar(target_ber, "target_ber")
+    if not 0 < target_ber < 0.5:
+        raise ValueError("target_ber must be between 0 and 0.5.")
+    if target_ber < _MIN_TARGET_BER:
+        raise ValueError(
+            f"target_ber must be at least {_MIN_TARGET_BER:g} for OMA searches "
+            "because Gaussian tail probabilities can underflow."
+        )
+
+
+def _tolerance(limit: float, reason: str) -> float:
+    """Equality tolerance for a sampled constraint, distinct from root accuracy."""
+    if reason == "ber":
+        return 1e-12 * min(limit, 0.5 - limit)
+    if reason == "nrz_limit":
+        return 8 * ulp(1.0)
+    return 1e-12
+
+
+def _active_electrical(limits: tuple[tuple[str, float], ...]) -> frozenset[str]:
+    """Compare dimensionless electrical residuals at the actual OMA trial."""
+    return frozenset(
+        reason for reason, value in limits if abs(value) <= _tolerance(0, reason)
+    )
 
 
 class _Unresolved(Exception):
@@ -51,7 +84,10 @@ def _grid(span: SearchInterval, step: float, budget: int | None = None) -> list[
 
 
 def _extrema(
-    grid: list[float], value: Callable[[float], float], reason: str
+    grid: list[float],
+    value: Callable[[float], float],
+    reason: str,
+    minima: dict[float, dict[float, float]] | None = None,
 ) -> list[tuple[float, float]]:
     """Refine candidate minima and maxima in local dB coordinates."""
     samples = {x: value(x) for x in grid}
@@ -64,8 +100,17 @@ def _extrema(
             sign = -1
         else:
             continue
+        probes: dict[float, float] = {}
+
+        def objective(shift: float) -> float:
+            point = float(x + shift)
+            y = value(point)
+            if minima is not None and sign == 1:
+                probes[point] = y
+            return sign * y
+
         result = minimize_scalar(
-            lambda shift: sign * value(float(x + shift)),
+            objective,
             bounds=(left - x, right - x),
             method="bounded",
             options={"xatol": _EXTREMUM_DB, "maxiter": _MAX_ITER},
@@ -74,8 +119,12 @@ def _extrema(
             raise _Unresolved(
                 float(x + result.x), f"Could not resolve {reason} extremum.", "extremum"
             )
+        anchor = x
         if result.fun < sign * b:
-            samples[float(x + result.x)] = float(sign * result.fun)
+            anchor = float(x + result.x)
+            samples[anchor] = float(sign * result.fun)
+        if minima is not None and probes:
+            minima.setdefault(anchor, {}).update(probes)
     return sorted(samples.items())
 
 
@@ -89,18 +138,42 @@ def _windows(
     refine: bool = True,
     strict: bool = False,
     contacts: set[float] | None = None,
+    extra: list[float] | None = None,
+    tangent_trials: set[float] | None = None,
+    progress: list[SearchInterval] | None = None,
 ) -> tuple[list[SearchInterval], float]:
     """Find value <= limit on a continuous segment, with ties and tangencies."""
-    samples = _extrema(grid, value, reason) if refine else [(x, value(x)) for x in grid]
-    if strict:
-        tolerance = 0.0
-    elif reason == "ber":
-        tolerance = 1e-12 * min(limit, 0.5 - limit) if refine else 0
-    elif reason == "nrz_limit":
-        tolerance = 8 * ulp(1.0)
-    else:
-        tolerance = 1e-12
+    minima = {} if tangent_trials is not None and not strict else None
+    samples = (
+        _extrema(grid, value, reason, minima)
+        if refine
+        else [(x, value(x)) for x in grid]
+    )
+    if extra:
+        # New evidence brackets crossings. It is not another grid on which
+        # to launch an extremum search for every near-identical trial.
+        known = dict(samples)
+        for x in extra:
+            if x not in known:
+                known[x] = value(x)
+        samples = sorted(known.items())
+    tolerance = (
+        0.0 if strict or (reason == "ber" and not refine) else _tolerance(limit, reason)
+    )
     points = [(x, limit if abs(y - limit) <= tolerance else y) for x, y in samples]
+    # A peak above target inside a window (including a shared knot) must
+    # bracket crossings even if it would round to equality at an edge.
+    if progress is not None:
+        if not span.lower_reasons and samples[0][1] > limit:
+            points[0] = samples[0]
+        if not span.upper_reasons and samples[-1][1] > limit:
+            points[-1] = samples[-1]
+        for i in range(1, len(points) - 1):
+            if (
+                samples[i][1] > limit
+                and max(points[i - 1][1], points[i + 1][1]) <= limit
+            ):
+                points[i] = samples[i]
 
     # A contact from the admissible side is still a knot for the next
     # constraint (e.g. a BER dip at a local maximum of loaded gain).
@@ -114,8 +187,17 @@ def _windows(
         if strict:
             # A zero-slope plateau has many zeros. Locate its edge from the
             # positive-slope side, without normalizing by a zero derivative.
+            outside = right if inside == left else left
+
+            def side(x: float) -> int:
+                nonlocal outside
+                if value(x) < limit:
+                    return -1
+                outside = x
+                return 1
+
             root, result = bisect(
-                lambda x: -1 if value(x) < limit else 1,
+                side,
                 left,
                 right,
                 xtol=_ROOT_DB,
@@ -125,7 +207,9 @@ def _windows(
             )
             if not result.converged:
                 raise _Unresolved(root, "Could not resolve slope boundary.", "crossing")
-            return float(root)
+            # The last bisection probe can be a valid point. An open edge
+            # must be on the zero-slope side of the final bracket.
+            return float(outside)
         root, result = brentq(
             lambda x: value(x) - limit,
             left,
@@ -141,7 +225,7 @@ def _windows(
         if reason == "nrz_limit" and value(root) > limit + tolerance:
             root = nextafter(root, inside)
         if reason == "ber":
-            if not isclose(value(root), limit, rel_tol=1e-6):
+            if not isclose(value(root), limit, rel_tol=_BER_ROOT_RTOL):
                 raise _Unresolved(
                     root,
                     "Cannot resolve target_ber at floating-point precision.",
@@ -179,12 +263,33 @@ def _windows(
                 span.upper_reasons | tie,
             )
         elif points[i + 1][1] > limit or (strict and points[i + 1][1] == limit):
-            end = x if tie else crossing(i, x)
+            # If the upper crossing runs out of budget, the lower edge and
+            # the last admissible sample are still available for verification.
+            try:
+                end = x if tie else crossing(i, x)
+            except _Unresolved as exc:
+                if progress is not None and exc.stage == "budget":
+                    progress.append(
+                        SearchInterval(
+                            start, x, closed, True, reasons, frozenset({"unresolved"})
+                        )
+                    )
+                raise
             end_closed, end_reasons = not strict, why
         else:
             continue
         piece = SearchInterval(start, end, closed, end_closed, reasons, end_reasons)
         if piece._nonempty:
             windows.append(piece)
+            if progress is not None:
+                progress.append(piece)
+            if piece.width_db == 0 and minima and tangent_trials is not None:
+                # Only probes of this particular minimum can be roundoff
+                # copies of its contact. Unrelated equalities are evidence.
+                tangent_trials.update(
+                    p
+                    for p, y in minima.get(start, {}).items()
+                    if abs(y - limit) <= tolerance
+                )
         start = None
     return windows, min(y for _, y in samples)

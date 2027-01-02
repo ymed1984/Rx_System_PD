@@ -53,14 +53,18 @@ def main() -> None:
             f"受信 OMA {row.oma_dbm:+.0f} dBm　Q {row.result.q_rx:.4f}　BER {row.result.ber:.6g}"
         )
 
-    print("目標 BER 1e-12、探索範囲 −40〜+10 dBm。+10 dBm は探索を止めた位置です。")
+    # 逆算の対応範囲は 1e-290 <= target_ber < 0.5。順算の BER は 0 に丸まる場合がある。
+    target_ber = 1e-12
+    print(
+        f"目標 BER {target_ber:g}、探索範囲 −40〜+10 dBm。+10 dBm は探索を止めた位置です。"
+    )
     for label, static, swing_db in (
         ("電流差圧縮 1 dB 以下", False, 1.0),
         ("光 1 が 1 mW 以下", True, None),
         ("任意制約なし", False, None),
     ):
         s = receiver_oma_intervals_dbm(
-            1e-12,
+            target_ber,
             6,
             provider,
             rx,
@@ -85,7 +89,7 @@ def main() -> None:
     print("静的 PD で暗ショット雑音だけを変更した場合の必要 OMA")
     for dark_a in (0, 1e-9, 1e-6, 10e-6, 100e-6):
         fixed = StaticPDProvider(replace(pd, dark_current_a=dark_a), acquired)
-        s = receiver_oma_intervals_dbm(1e-12, 6, fixed, rx, expected=expected)
+        s = receiver_oma_intervals_dbm(target_ber, 6, fixed, rx, expected=expected)
         x = s.required_oma_dbm
         minimum = "最小値を確定できません" if x is None else f"{x:.10f} dBm"
         print(f"  {dark_a:g} A　{minimum}　{s.status}")

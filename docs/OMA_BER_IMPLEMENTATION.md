@@ -1,8 +1,8 @@
 # OMA–BER 計算の実装と再現手順
 
-[物理原理編](OMA_BER_PHYSICS.md) ｜ [README](../README.md) ｜ 対象実装 [65ed383](https://github.com/ymed1984/Rx_System_PD/commit/65ed3831b760a0f50fa0db60ccb6324ad881960f)
+[物理原理編](OMA_BER_PHYSICS.md) ｜ [受信器ガイド](RECEIVER_GUIDE.md) ｜ [README](../README.md) ｜ [v0.6 の試験記録](execplans/OMA_BER_THREE_LAYER_EXECPLAN.md#regression-v06)
 
-この資料では、光入力から BER を求める順算と、目標 BER から OMA の範囲を求める逆算を再現する。物理的な前提や式の導出は原理編に、関数、引数、返り値、数値計算上の注意は本編にまとめた。
+この資料は入口の選び方、実装とテストの対応、従来の静的 PD 計算の再現方法をまとめたもの。静的モデルの基本例は [初版の実装](https://github.com/ymed1984/Rx_System_PD/commit/65ed3831b760a0f50fa0db60ccb6324ad881960f) に由来する。接続条件、輸送モデル、測定表、校正と検証を扱う場合は [受信器ガイド](RECEIVER_GUIDE.md) を併用する。
 
 | 目的 | 入口 |
 |---|---|
@@ -27,6 +27,30 @@ uv run --frozen python examples/10_plot_pd_bandwidth.py
 例 04 は目標 BER `1e-6` で **−17.169 dBm**。例 10 は `1e-12` で条件ごとの OMA 範囲を表示する。既定ではグラフを画面表示せず、ファイルも保存しない。下の再現コードは後者の条件で計算する。
 
 ## モジュール対応表
+
+### 目的に合わせて入口を選ぶ
+
+| 調べたいこと | API と返り値 | 解釈上の注意 |
+|---|---|---|
+| 線形・静的 PD の単点と感度 | `calculate_ber_from_oma` の辞書、`required_oma_dbm` の数値、`oma_intervals_dbm` の閉区間 | 下の再現例で使用。区間端ごとに一つの代表理由を返す |
+| 接続を指定した PD と RX | `provider.evaluate` → `PDCase` → `receiver_noise_budget` または `evaluate_receiver` | 動作点を保持して RX 条件を比較。負荷を変える場合は PD 特性も再評価する |
+| 適用域と制約を含む単点・逆算 | `receiver_point_dbm` → `PointAssessment`、`receiver_oma_intervals_dbm` → `SearchResult` | `purpose` をそろえる。端点の開閉、複数理由、未解決域と設計用 H を別々に確認する |
+| 事前に固定した予測の評価 | `FrozenTransportPrediction.compare_ber` | 登録した単一谷の完全な計数系列に限る。境界・比較域・独立性の検査を含む |
+| 欠測を含む複数区間の観測集計 | `observed_ber_windows` → 予定表、観測行、連続域、谷ごとの結果 | 各端の候補と保留理由を残す。設計用 H の承認機能は含まない |
+
+### 3 層と検証処理
+
+| 対象 | 実装 | 回帰試験 |
+|---|---|---|
+| 受信面への光損失、背景、光源条件 | [OpticalInput](../src/oma_ber/link_budget.py) | [光入力](../tests/test_optical_inputs.py) |
+| 層 3　暗電流の形状依存と接合電圧 | [dark_current](../src/oma_ber/dark_current.py)・[dark_iv](../src/oma_ber/dark_iv.py) | [形状](../tests/test_dark_current.py)・[輸送との連立](../tests/test_coupled_transport.py) |
+| 層 2　共通の動作点と応答 | [pd_types](../src/oma_ber/pd_types.py)・[静的 PD](../src/oma_ber/pd_characteristics.py)・[輸送モデル](../src/oma_ber/transport_provider.py)・[端子表](../src/oma_ber/measured_pd.py) | [PD 単独](../tests/test_pd_characteristics.py)・[輸送](../tests/test_transport_provider.py)・[測定表](../tests/test_measured_pd.py) |
+| 層 1　レベル別雑音と判定 | [rx_analysis](../src/oma_ber/rx_analysis.py)・[current_psd](../src/oma_ber/current_psd.py) | [単点](../tests/test_rx_analysis.py)・[PSD](../tests/test_current_psd.py) |
+| 適用条件、掃引、区間探索 | [applicability](../src/oma_ber/applicability.py)・[receiver_sweep](../src/oma_ber/receiver_sweep.py)・[oma_search](../src/oma_ber/oma_search.py) | [適用域](../tests/test_applicability.py)・[逆算](../tests/test_oma_search.py) |
+| 出典と登録予測 | [transport_evidence](../src/oma_ber/transport_evidence.py)・[transport_prediction](../src/oma_ber/transport_prediction.py) | [親系列と分割、予測の照合](../tests/test_transport_evidence.py) |
+| 計数と区間判定 | [共通の二項区間](../src/oma_ber/_ber_validation.py)・[observed_ber](../src/oma_ber/observed_ber.py) | [合成演習](../tests/test_t12_validation.py)・[不等間隔・打切り](../tests/test_observed_ber.py) |
+
+### 基本計算と従来の静的 PD
 
 公開 API は [`oma_ber.__init__`](../src/oma_ber/__init__.py) から読み込める。作図関数は [`oma_ber.plotting`](../src/oma_ber/plotting.py) から直接読み込む。
 
@@ -243,11 +267,32 @@ F(t)=\ln\frac{f_1}{f_0}
 =\frac12(z_0-z_1)(z_0+z_1)-\left(\ln\sigma_1-\ln\sigma_0\right)
 ```
 
-等雑音では中点。異なる場合は `F(0) >= 0` なら下端、`F(1) <= 0` なら上端、それ以外は [SciPy の `brentq`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.brentq.html) で零点を求める。これにより電流差が µA 級でも探索の尺度が変わらない。修正前後の比較は[数値安定化計画](execplans/OMA_BER_STABILIZATION_EXECPLAN.md)にある。
+等雑音では中点。異なる場合は `F(0) >= 0` なら下端、`F(1) <= 0` なら上端、それ以外は [SciPy の `brentq`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.brentq.html) で零点を求める。これにより電流差が µA 級でも探索の尺度が変わらない。修正前後の比較は[数値安定化計画](completed/execplans/OMA_BER_STABILIZATION_EXECPLAN.md)にある。
+
+<a id="inverse-ber-floor"></a>
+
+### 逆算で比較できる目標 BER
+
+3 つの OMA 逆算関数は `1e-290 <= target_ber < 0.5` を共通に要求し、範囲外なら PD 評価前に
+`ValueError` を返す。[R09 の線形 PD](completed/reviews/OMA_BER_THREE_LAYER_REVIEW_V04.md#r09) では、
+−4.4 dBm の BER が `erfc` で 0 に丸められる。順算のしきい値と RMS 雑音から
+`log_ndtr(-z0)` と `log_ndtr(-z1)` を `logaddexp` で足し、$\ln 2$ を引いて検算すると、
+BER は約 $2.6292\times10^{-311}$ で目標 $10^{-312}$ を超える。
+
+下限 $10^{-290}$ では、標本の等値判定幅は $10^{-302}$、BER 根の許容誤差は $10^{-296}$。
+狭い方でも倍精度の最小正規化数（約 $2.23\times10^{-308}$）の約 45 万倍あり、
+非正規化数を 0 に丸める環境でも小さい側の裾の消失が判定幅に及ぼす影響を抑えられる。
+下限は実行時に `erfc` が初めて 0 になる位置に依存させない。
+
+arm64・Python 3.12.16・SciPy 1.17.1 では、$Q(z)$ を $z=0$ から $Q(z)=10^{-290}$ まで、
+両裾の平均を一方が $2\times10^{-290}$ で他方が同じ値から $z=40$ までの範囲で調べた。
+各範囲を $z$ の等間隔で 10,001 点ずつ照合し、対数計算との最大相対差は順に
+$3.42\times10^{-13}$ 以下、$2.28\times10^{-13}$ 以下だった。
+[T07b・T09d](../tests/test_oma_search.py) では両裾の偏り、下限の直前・直後、通常の目標を検査する。
 
 ### 高入力側の再悪化を探索する
 
-1. `0 < target_ber < 0.5`、有限の探索端、下限 < 上限を確認し、光入力条件と帯域データの範囲を反映する。帯域表の平均光パワーは ER を使って OMA [dBm] に変換する。
+1. 目標 BER が上記の範囲内で、探索端が有限かつ下限 < 上限であることを確認し、光入力条件と帯域データの範囲を反映する。帯域表の平均光パワーは ER を使って OMA [dBm] に変換する。
 2. 静的電流が線形かつ帯域一定なら両端から交点を求める。静的圧縮または入力依存帯域があれば、帯域曲線の各折れ点で分け、各区間を最大 0.25 dB 刻みで評価する。
 3. `_sample_ber` で極小・極大候補を見つけ、近傍を `minimize_scalar` で精密化する。探索の両端が未達でも、途中にある狭い達成区間や目標への接点を探す。
 4. 符号が変わる箇所で `BER(OMA) - target_ber` の零点を `brentq` で求める。得られた交点は丸める前に順算し、目標との相対誤差が `1e-6` 以内か検証する。
@@ -263,13 +308,23 @@ F(t)=\ln\frac{f_1}{f_0}
 | [01](../examples/01_nrz_oma_to_ber.py) | OMA −10 dBm での光レベル、電流、Q、BER | [単点と掃引のテスト](../tests/test_sweep.py) |
 | [02](../examples/02_sweep_oma.py) | 線形時の OMA 対 Q・BER | [BER のテスト](../tests/test_ber.py) |
 | [03](../examples/03_sweep_responsivity.py) | OMA −12 dBm を固定して受光感度を変更 | [光子から電流へ](OMA_BER_PHYSICS.md#光子から電流へ) |
-| [04](../examples/04_required_oma.py) | 必要 OMA を逆算し、同じ入力で順算 | [数値安定化計画](execplans/OMA_BER_STABILIZATION_EXECPLAN.md) |
+| [04](../examples/04_required_oma.py) | 必要 OMA を逆算し、同じ入力で順算 | [数値安定化計画](completed/execplans/OMA_BER_STABILIZATION_EXECPLAN.md) |
 | [05](../examples/05_plot_oma_sweep.py) | OMA に対する BER と Q の図 | [図](../tmp/oma_sweep.png)・[描画テスト](../tests/test_plotting.py) |
 | [06](../examples/06_plot_responsivity_sweep.py) | 目標 BER を固定した必要 OMA 対受光感度 | [図](../tmp/responsivity_sweep.png)・[実行テスト](../tests/test_responsivity_example.py) |
 | [09](../examples/09_plot_pd_saturation.py) | 静的圧縮、受信可能範囲、圧縮電流固定と圧縮光パワー固定の比較 | [図](../tmp/pd_saturation.png)・[実行テスト](../tests/test_saturation_example.py) |
 | [10](../examples/10_plot_pd_bandwidth.py) | 同じ PD で信号帯域とシンボルレートを変更 | [図](../tmp/pd_bandwidth.png)・[実行テスト](../tests/test_bandwidth_example.py) |
+| [11](../examples/11_plot_pd_rf.py) | 正弦波の RF 圧縮と NRZ の設計試算 | [RF](../tests/test_rf.py) |
+| [12](../examples/12_pd_transport.py)・[12 作図](../examples/12_plot_pd_transport.py) | 仮想 PD の輸送・帯域・複素応答 | [小信号 RF](../tests/test_transport_rf.py) |
+| [13](../examples/13_fit_pd_transport.py) | DC・複素 RF の多点校正 | [係数推定](../tests/test_transport_fit.py) |
+| [14](../examples/14_pd_characteristics.py)・[15](../examples/15_receiver_analysis.py) | PD 単独、受信器の雑音・判定 | [単点](../tests/test_rx_analysis.py) |
+| [16](../examples/16_transport_receiver.py) | 輸送モデルの端子電流、利得、BER | [輸送モデル](../tests/test_transport_provider.py) |
+| [17](../examples/17_receiver_oma_search.py)・[18](../examples/18_transport_oma_search.py) | OMA 掃引、逆算と端点理由 | [探索](../tests/test_oma_search.py)・[輸送と探索](../tests/test_transport_search.py) |
+| [19](../examples/19_measured_pd.py) | 合成端子表、雑音の置換、光源条件 | [合成表](../tests/test_measured_pd.py) |
+| [20](../examples/20_dark_current_physics.py) | 暗電流と接合状態 | [連立](../tests/test_coupled_transport.py) |
+| [21](../examples/21_t12_validation.py) | 予測保存と模擬計数の照合 | [T12](../tests/test_t12_validation.py) |
+| [22](../examples/22_observed_ber_windows.py) | 谷ごとの候補と保留理由 | [観測区間](../tests/test_observed_ber.py) |
 
-例 05、06、09、10 は `--show` で表示、`--save` で `tmp/` の既定 PNG に保存、`--save 保存先.png` で出力先を選べる。例 06 は `--target-ber 1e-6` のように目標を変更できる。保存は同名のファイルを上書きする。
+例 05、06、09、10、11、12 の作図版と 13 は `--show` で表示、`--save` で `tmp/` の既定 PNG に保存、`--save 保存先.png` で出力先を選べる。例 06 は `--target-ber 1e-6` のように目標を変更できる。保存は同名のファイルを上書きする。
 
 ### 結果がおかしいとき
 
@@ -291,4 +346,4 @@ uv run --frozen ruff check .
 
 `test_saturation.py` は圧縮点、微分値、狭い区間や接点を検証する。`test_bandwidth.py` は入力依存の帯域、定格とデータ終端の区別、複数の達成区間を扱う。これらのテストが確認するのは採用したモデルとコードの整合性である。実デバイスへの適合性は同じ測定条件の光電流、周波数応答、BER との比較で確認する。
 
-設計の経緯は [MVP](execplans/OMA_BER_MVP_EXECPLAN.md)、[数値安定化](execplans/OMA_BER_STABILIZATION_EXECPLAN.md)、[可視化](execplans/OMA_BER_VISUALIZATION_EXECPLAN.md)、[飽和モデル Phase 1〜3](execplans/OMA_BER_SATURATION_EXECPLAN.md)の各計画書に残している。
+実装済みの挙動は [v0.6 の確認結果](execplans/OMA_BER_THREE_LAYER_EXECPLAN.md#regression-v06) にまとめた。設計の経緯は [MVP](completed/execplans/OMA_BER_MVP_EXECPLAN.md)、[数値安定化](completed/execplans/OMA_BER_STABILIZATION_EXECPLAN.md)、[可視化](completed/execplans/OMA_BER_VISUALIZATION_EXECPLAN.md)、[飽和モデル Phase 1〜3](completed/execplans/OMA_BER_SATURATION_EXECPLAN.md)の各計画書に残している。

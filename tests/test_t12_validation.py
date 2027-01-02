@@ -2,6 +2,8 @@
 
 import csv
 from dataclasses import replace
+from datetime import UTC, datetime
+from hashlib import sha256
 from importlib import import_module
 import json
 from math import expm1, log
@@ -51,6 +53,24 @@ def test_export_and_calibration_only_replay(demo, tmp_path, monkeypatch):
     }
     for name in ("A", "B"):
         item = summary["devices"][name]
+        path = output / item["prediction_file"]
+        assert sha256(path.read_bytes()).hexdigest() == item["prediction_sha256"]
+        saved = json.loads(path.read_bytes())
+        assert saved["plan"]["prediction_id"] == item["prediction_id"]
+        assert saved["plan"]["tolerance_db"] is None
+        assert datetime.fromisoformat(saved["frozen_utc"]).tzinfo == UTC
+        assert {"python", "numpy", "scipy", "platform"} <= saved["environment"].keys()
+        calibration = saved["calibration"]
+        assert calibration["fit"]["pd"] == item["frozen_pd"]
+        assert len(calibration["residuals"]) == 154
+        assert len(calibration["initial_pds"]) == 3
+        assert {r["series"]["acquisition"]["role"] for r in calibration["runs"]} == {
+            "calibration"
+        }
+        assert len(saved["dc_rf"]) == 2
+        assert all(len(rows) == 50 for rows in saved["dc_rf"].values())
+        assert len(saved["ber"]["grid_ber"]) == 241
+        assert saved["ber"]["intervals"][0]["upper_reasons"] == ["calibration"]
         train = {
             r["run_id"]: r
             for r in runs
@@ -115,7 +135,22 @@ def test_export_and_calibration_only_replay(demo, tmp_path, monkeypatch):
             )
         assert all(int(r["errors"]) > 0 or float(r["upper_ber"]) > 0 for r in curve)
         ber = item["ber"]
+        assert ber["validation_upper_dbm"] == pytest.approx(-1.256276, abs=1e-6)
+        assert ber["validation_upper_reasons"] == ["calibration"]
+        assert ber["design_high_dbm"] is None
+        assert ber["provenance_reasons"] == [
+            "ratings_unconfirmed",
+            "synthetic",
+            "verification_unbound",
+        ]
         assert ber["in_range_brackets"]["high_dbm"] is None
+        assert ber["high_error_interval_db"] is None
+        assert ber["width_error_interval_db"] is None
+        assert set(ber["decisions"].values()) == {"pending"}
+        lower = saved["ber"]["intervals"][0]["lower_dbm"]
+        assert ber["low_error_interval_db"] == pytest.approx(
+            [lower + 13.5, lower + 13.7]
+        )
         for i, key in enumerate(("low_dbm", "high_dbm")):
             a, b = ber["simulated_brackets"][key]
             assert a < ber["truth_dbm"][i] < b
@@ -131,12 +166,15 @@ def test_split_guards(demo):
         demo.record_run(tables, "A", "calibration", device, (1e-4,), 1)
     with pytest.raises(ValueError, match="重複"):
         demo.record_run(tables, "A", "validation", device, (1e-4, 1e-4), 1)
-    acq, held = demo.record_run(tables, "A", "validation", device, (1e-4,), 1)
-    with pytest.raises(ValueError, match="検証用"):
-        demo.validation_metrics(replace(acq, role="calibration"), held, device)
+    held = demo.record_run(tables, "A", "validation", device, (1e-4,), 1)
+    acq = held.series.acquisition
     wrong_load = replace(acq.connection, load_ohm=75)
-    with pytest.raises(ValueError, match="load_ohm"):
-        demo.validation_metrics(replace(acq, connection=wrong_load), held, device)
+    for altered in (
+        replace(acq, role="calibration"),
+        replace(acq, connection=wrong_load),
+    ):
+        with pytest.raises(ValueError, match="parent"):
+            replace(held, series=replace(held.series, acquisition=altered))
     with pytest.raises(ValueError, match="同じ測定系列"):
         demo.record_run(tables, "A", "validation", device, (1e-4,), 2)
 
@@ -183,3 +221,25 @@ def test_decision_examples_are_not_hardware_limits(demo):
     assert demo.compare_interval((0, 0), 0.01, None) == "pending"
     with pytest.raises(ValueError):
         demo.compare_interval((0, 0), -0.01, 0.1)
+
+
+def test_t12a_both_predictions_pinned_before_first_holdout(demo, tmp_path, monkeypatch):
+    output = tmp_path / "campaign"
+    record = demo.record_run
+    opened = []
+
+    def checked(tables, name, role, *args):
+        if role == "validation" and not opened:
+            manifest = (output / "predictions.sha256").read_text().splitlines()
+            assert len(manifest) == 2
+            for row in manifest:
+                pin, filename = row.split()
+                assert pin == sha256((output / filename).read_bytes()).hexdigest()
+            opened.append(name)
+        return record(tables, name, role, *args)
+
+    monkeypatch.setattr(demo, "record_run", checked)
+    demo.rehearse(output)
+    assert opened == ["A"]
+    with pytest.raises(FileExistsError):
+        demo.rehearse(output)

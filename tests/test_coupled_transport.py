@@ -238,6 +238,37 @@ def test_t10_decision_noise_and_small_swing(device, acquisition):
     )
 
 
+def test_t08c_not_reached_at_included_calibration_edge(device, acquisition):
+    pd = coupled(device, law(1e-4, minimum=1.495))
+    p = provider(pd, acquisition)
+    result = ob.receiver_oma_intervals_dbm(
+        1e-12,
+        6,
+        p,
+        RX,
+        -20,
+        1,
+        expected=acquisition.connection,
+        limit_to_saturation=True,
+    )
+    assert result.status == "completed"
+    (window,) = result.intervals
+    assert window.upper_closed and window.upper_reasons == {"calibration"}
+    (edge,) = result.pd_range.level1.intervals
+    assert (
+        edge.upper_closed and ob.operating_point(edge.upper_w, pd).dc_compression_db < 1
+    )
+    diag = ob.static_p1_diagnostics(
+        ob.nrz_levels_from_p1_er(edge.upper_w, 6),
+        p,
+        expected=acquisition.connection,
+        frequency_hz=50e9,
+    )
+    assert diag.pd_range == result.pd_range
+    assert diag.pd_range.static_p1_status == "not_reached"
+    assert diag.pd_range.static_p1_w is diag.static_p1_margin_db is None
+
+
 def test_t10_closed_calibration_and_open_physical_limit(device, acquisition):
     pd = coupled(device, law(1e-4, minimum=1.49))
     p = provider(pd, acquisition)
@@ -374,16 +405,19 @@ def test_t10_only_matching_illuminated_psd_replaces_both_shot_sources(
             measured_psd=ob.MeasuredPSD(level0=dark, level1=dark),
         )
 
-    def spectrum(level):
+    def spectrum(level, role):
         return replace(
             dark,
             optical_power_w=level.optical_power_w,
+            level=role,
             components="photo_dark",
             dark_invariant=False,
             densities_a2_per_hz=(2 * ob.Q_E * level.total_current_a,) * 2,
         )
 
-    pair = ob.MeasuredPSD(level0=spectrum(case.level0), level1=spectrum(case.level1))
+    pair = ob.MeasuredPSD(
+        level0=spectrum(case.level0, "P0"), level1=spectrum(case.level1, "P1")
+    )
     measured = ob.evaluate_receiver(case, RX, expected=p.connection, measured_psd=pair)
     white = ob.evaluate_receiver(case, RX, expected=p.connection)
     assert measured.q_rx == pytest.approx(white.q_rx, rel=1e-13)

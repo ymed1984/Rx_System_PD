@@ -2,12 +2,19 @@
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
-from math import fsum, isclose, isfinite
+from math import fsum, isfinite
 
 from oma_ber._validation import require_non_negative, require_positive, require_scalar
 from oma_ber.link_budget import OpticalInput
 from oma_ber.modulation import NRZLevels, _checked, nrz_levels_from_oma_er
-from oma_ber.pd_range import PDPointError, PDRange, PowerDomain, PowerInterval
+from oma_ber.pd_range import (
+    PDPointError,
+    PDRange,
+    PowerDomain,
+    PowerInterval,
+    _near_power_edge,
+    _projected_gap_edge_w,
+)
 from oma_ber.pd_types import Acquisition, Connection, PDCase, PDLevel, PDResponse
 from oma_ber.saturation import _margin_db
 
@@ -176,10 +183,16 @@ class MeasuredPDProvider:
             max_level1_power_w=self.max_level1_power_w,
             max_average_power_w=self.max_average_power_w,
             static_p1_w=self.static_p1_w,
+            static_p1_source="terminal_table.static_p1_w",
         )
 
     def _lookup(
-        self, power_w: float, stage: str, column: int | None = None
+        self,
+        power_w: float,
+        stage: str,
+        column: int | None = None,
+        *,
+        levels: NRZLevels | None = None,
     ) -> tuple[PDLevel, complex | None]:
         require_non_negative(power_w, "optical_power_w [W]")
         j = bisect_left(self._powers, power_w)
@@ -198,16 +211,18 @@ class MeasuredPDProvider:
         ):
             piece = None
         if not exact and piece is None:
-            for i in (j, j - 1):
-                if 0 <= i < len(self.samples) and isclose(
-                    power_w, self._powers[i], rel_tol=1e-12
-                ):
-                    j = i
-                    break
-            else:
+            edge = None
+            if j == len(self.samples) and _near_power_edge(power_w, self._powers[-1]):
+                edge = self._powers[-1]
+            elif levels is not None and 0 < j < len(self.samples):
+                edge = _projected_gap_edge_w(
+                    levels, stage, self._powers[j - 1], self._powers[j]
+                )
+            if edge is None:
                 raise PDPointError(
                     stage, power_w, "Missing RF or DC data, or outside calibration [W]."
                 )
+            j = bisect_left(self._powers, edge)
         if exact or piece is None:
             left = right = self.samples[j]
             photo = left.total_current_a - dark
@@ -277,11 +292,13 @@ class MeasuredPDProvider:
             optical_input = levels
             levels = levels.levels
         _checked(levels)
-        low = self._lookup(levels.p0_w, "level0")[0]
-        high = self._lookup(levels.p1_w, "level1")[0]
+        low = self._lookup(levels.p0_w, "level0", levels=levels)[0]
+        high = self._lookup(levels.p1_w, "level1", levels=levels)[0]
         h = slope = None
         if frequency_hz is not None:
-            mean, h = self._lookup(levels.pavg_w, "average", self._column(frequency_hz))
+            mean, h = self._lookup(
+                levels.pavg_w, "average", self._column(frequency_hz), levels=levels
+            )
             slope = mean.differential_responsivity_a_per_w
         return PDCase(
             levels=levels,

@@ -5,7 +5,12 @@ from math import hypot, sqrt, ulp
 
 from oma_ber._validation import require_non_negative, require_positive, require_scalar
 from oma_ber.ber import ber_from_gaussian_levels
-from oma_ber.current_psd import CurrentPSD, MeasuredPSD
+from oma_ber.current_psd import (
+    CurrentPSD,
+    MeasuredPSD,
+    RINReference,
+    _require_rin_reference,
+)
 from oma_ber.noise import _local_rin_rms_a, tia_noise_rms_a
 from oma_ber.pd_types import Connection, NRZDomainError, PDCase, PDLevel, PDResponse
 from oma_ber.receiver import Receiver
@@ -75,11 +80,15 @@ class MeasuredNoiseTerms:
 
 @dataclass(frozen=True, kw_only=True)
 class NoiseBudget:
-    """Input-referred currents [A RMS] over the common bandwidth [Hz]."""
+    """Input-referred currents [A RMS] over the common bandwidth [Hz].
+
+    rin_reference specifies the basis of white RIN or the matching PSD.
+    """
 
     level0: NoiseTerms | MeasuredNoiseTerms
     level1: NoiseTerms | MeasuredNoiseTerms
     noise_bandwidth_hz: float
+    rin_reference: RINReference = "total"
 
     pd_noise_transfer: float | None = field(init=False, default=1.0)
     noise_model: str = field(init=False, default="independent_white_one_sided")
@@ -123,8 +132,22 @@ class ReceiverResult:
         return self.ber_from_q == 0.0
 
 
+def _rin_powers_w(case: PDCase, reference: RINReference) -> tuple[float, float]:
+    """Select the two PD-plane powers [W] that scale white RIN."""
+    _require_rin_reference(reference)
+    if reference == "total":
+        return case.level0.optical_power_w, case.level1.optical_power_w
+    if case.optical_input is None:
+        raise ValueError(
+            "rin_reference='signal' requires OpticalInput with the signal "
+            "and background powers [W]."
+        )
+    signal = case.optical_input.signal_levels
+    return signal.p0_w, signal.p1_w
+
+
 def _level_noise(
-    point: PDLevel, rx: Receiver, spectrum: CurrentPSD | None
+    point: PDLevel, rx: Receiver, spectrum: CurrentPSD | None, rin_power_w: float
 ) -> NoiseTerms | MeasuredNoiseTerms:
     if point.noise_model != PDLevel.noise_model:
         raise ValueError("noise_model must specify independent white PD shot noise.")
@@ -135,7 +158,7 @@ def _level_noise(
     if "rin" not in replaced:
         try:
             rin_a = _local_rin_rms_a(
-                point.differential_responsivity_a_per_w, point.optical_power_w, rx
+                point.differential_responsivity_a_per_w, rin_power_w, rx
             )
         except OverflowError as exc:
             raise ValueError(
@@ -170,12 +193,17 @@ def receiver_noise_budget(
     *,
     expected: Connection | None = None,
     measured_psd: MeasuredPSD | None = None,
+    rin_reference: RINReference = "total",
 ) -> NoiseBudget:
     """Integrate independent current sources over the RX bandwidth [Hz].
 
     Supply expected acquisition conditions from the test specification.
     Signal frequency [Hz] is irrelevant to this noise-only calculation.
+    For white RIN [dB/Hz], use total incident power [W] by default, or
+    'signal' for received signal power before the constant background.
+    Both use the local slope [A/W] and shot noise at total power.
     Measured current PSDs [A²/Hz] replace their declared white sources.
+    Included RIN requires matching source, reference and bandwidth [Hz].
     """
     if not isinstance(case, PDCase):
         raise ValueError("case must be a PDCase with terminal currents [A].")
@@ -184,17 +212,19 @@ def receiver_noise_budget(
     if not isinstance(expected, Connection):
         raise ValueError("expected must specify all Connection conditions.")
     expected.require_match(case.connection)
+    rin0_w, rin1_w = _rin_powers_w(case, rin_reference)
     low = high = None
     if measured_psd is not None:
         if not isinstance(measured_psd, MeasuredPSD):
             raise ValueError("measured_psd must supply a MeasuredPSD pair.")
         low, high = measured_psd.level0, measured_psd.level1
-        low.require_match(case, case.level0, rx)
-        high.require_match(case, case.level1, rx)
+        low.require_match(case, case.level0, rx, rin_reference=rin_reference)
+        high.require_match(case, case.level1, rx, rin_reference=rin_reference)
     return NoiseBudget(
-        level0=_level_noise(case.level0, rx, low),
-        level1=_level_noise(case.level1, rx, high),
+        level0=_level_noise(case.level0, rx, low, rin0_w),
+        level1=_level_noise(case.level1, rx, high, rin1_w),
         noise_bandwidth_hz=rx.noise_bandwidth_hz,
+        rin_reference=rin_reference,
     )
 
 
@@ -222,6 +252,10 @@ def _signal_gain(response: PDResponse, rate_baud: float | None) -> float:
             f"Got method={response.method}, applied_poles={response.applied_poles}."
         )
     gain = response.signal_gain
+    if response.response_a_per_w == 0j:
+        raise NRZDomainError(
+            response, "Zero RF response [A/W] gives signal_gain=0 [1] for NRZ."
+        )
     require_positive(gain, "signal_gain [1]")
     # Independently computed AC and DC slopes can differ by a few ULPs at
     # unity. Keep the actual ratio, including when it exceeds the model limit.
@@ -286,15 +320,24 @@ def evaluate_receiver(
     expected: Connection | None = None,
     optimize_threshold: bool = True,
     measured_psd: MeasuredPSD | None = None,
+    rin_reference: RINReference = "total",
 ) -> ReceiverResult:
     """Evaluate equal-prior NRZ means, noise and threshold [A], Q and BER.
 
     The required expected connection comes from the RX specification. A rate
     [Bd] requires a response at half that rate [Hz]. Omit both to skip signal
     filtering. Optional measured current PSDs [A²/Hz] are level-specific.
+    White RIN refers to total power [W] unless 'signal' is selected with
+    an OpticalInput that retains the signal and constant background [W].
+    A zero complex response [A/W] raises NRZDomainError because this decision
+    requires a positive signal swing. Noise-only evaluation remains available.
     """
     budget = receiver_noise_budget(
-        case, rx, expected=expected, measured_psd=measured_psd
+        case,
+        rx,
+        expected=expected,
+        measured_psd=measured_psd,
+        rin_reference=rin_reference,
     )
     if not isinstance(optimize_threshold, bool):
         raise ValueError("optimize_threshold must be a boolean.")

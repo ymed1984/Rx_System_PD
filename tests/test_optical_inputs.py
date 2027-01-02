@@ -119,3 +119,44 @@ def test_physical_loss_and_background_are_independent_of_sensitivity_reserve() -
         replace(source, losses_db=(-1.0,))
     with pytest.raises(ValueError, match="background_power_w"):
         replace(source, background_power_w=-1e-4)
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [
+        {"oma_w": 300e-6, "er_db": ob.linear_to_db(4)},
+        {"p0_w": 100e-6, "p1_w": 400e-6},
+        {"average_power_w": 250e-6, "er_db": ob.linear_to_db(4)},
+        {"p1_w": 400e-6, "er_db": ob.linear_to_db(4)},
+    ],
+)
+def test_t02a_keep_signal_after_losses_before_background(pair: dict) -> None:
+    trial = ob.OpticalInput(
+        source_plane="tx",
+        purpose="R05",
+        losses_db=(1, 2),
+        background_power_w=100e-6,
+        **pair,
+    )
+    signal = trial.signal_levels
+    assert signal == replace(trial, background_power_w=0).levels
+    assert signal.p0_w == pytest.approx(100e-6 * 10**-0.3, rel=1e-12, abs=0)
+    assert signal.p1_w == pytest.approx(400e-6 * 10**-0.3, rel=1e-12, abs=0)
+    assert signal.er_linear == pytest.approx(4)
+    assert trial.levels.p0_w == signal.p0_w + 100e-6
+    assert trial.levels.p1_w == signal.p1_w + 100e-6
+    assert trial.levels.oma_w == signal.oma_w
+    assert trial.levels.er_db < signal.er_db
+
+
+def test_t02a_preserve_weak_signal_without_subtracting_rounded_background() -> None:
+    trial = ob.OpticalInput(
+        source_plane="pd",
+        purpose="roundoff",
+        oma_w=1e-15,
+        er_db=6,
+        background_power_w=1.0,
+    )
+    signal = ob.nrz_levels_from_oma_er(1e-15, 6)
+    assert trial.levels.p0_w - trial.background_power_w != signal.p0_w
+    assert trial.signal_levels == signal

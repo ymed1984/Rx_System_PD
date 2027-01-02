@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from math import exp, hypot, inf, isclose, isfinite, log10, log1p, sqrt, ulp
+from typing import Literal
 
 from scipy.constants import c, elementary_charge, h
 from scipy.optimize import brentq
@@ -312,8 +313,10 @@ def _calibration_edge(pd: TransportPD) -> bool:
     )
 
 
-def _static_p1_w(pd: TransportPD) -> float | None:
-    """DC 1 dB power [W] at the actual bias and load, if physically reached.
+def _static_p1_reference(
+    pd: TransportPD,
+) -> tuple[float | None, Literal["not_applicable", "not_reached"] | None]:
+    """DC 1 dB power [W] at the actual bias and load, or why it is absent.
 
     At the specified DC ratio, Q/I is fixed by charge balance. Both voltage
     drop and screening decrease the velocity monotonically along this line.
@@ -323,7 +326,7 @@ def _static_p1_w(pd: TransportPD) -> float | None:
     r = c.photo_path_ohm
     scale = _screening_scale(pd)
     if not pd.loss_rate_per_s or not (r or scale):
-        return None
+        return None, "not_applicable"
     response = pd.photo_responsivity_a_per_w * 10 ** (-1 / 20)
     seconds = (pd.generation_responsivity_a_per_w / response - 1) / pd.loss_rate_per_s
     speed = pd.extraction_length_m / seconds
@@ -341,10 +344,16 @@ def _static_p1_w(pd: TransportPD) -> float | None:
         field, _ = _field(current_a * seconds, bias, pd)
         return c._velocity(field)[0] - speed
 
-    if residual(upper) >= 0:
-        return None
+    # A crossing at the voltage floor counts only for an included table end.
+    end = residual(upper)
+    if end >= 0:
+        if end == 0 and upper == bias_limit and _calibration_edge(pd):
+            return upper / response, None
+        return None, "not_reached"
     current = brentq(residual, 0, upper, xtol=ulp(0.0))
-    return current / response if current < bias_limit else None
+    if current >= bias_limit and not _calibration_edge(pd):
+        raise RuntimeError("Static 1 dB crossing unresolved at the open bias limit.")
+    return current / response, None
 
 
 def _solve_charge(g: float, pd: TransportPD) -> tuple[float, float]:

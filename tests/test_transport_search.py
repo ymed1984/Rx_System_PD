@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from importlib import import_module
-from math import erfc, pi, sqrt, ulp
+from math import erfc, log10, pi, sqrt, ulp
 from pathlib import Path
 
 import pytest
@@ -141,7 +141,9 @@ def test_t06_t07_t08_two_ber_edges_and_swing_constraint(device):
     result = search(p)
     assert result.status == "completed" and not result.failures
     assert result.pd_range.static_p1_w == pytest.approx(1e-3, rel=1e-12)
-    assert replace(result.pd_range, static_p1_w=None) == ob.PDRange()
+    assert result.pd_range == ob.PDRange(
+        static_p1_w=result.pd_range.static_p1_w, static_p1_source="transport_dc"
+    )
     (w,) = result.intervals
     assert w.lower_closed and w.upper_closed
     assert w.lower_reasons == w.upper_reasons == {"ber"}
@@ -296,11 +298,10 @@ def test_t08_general_velocity_law_and_dark_drop(transport_pd, exponent, screened
 
 def test_t08_unbounded_domains_and_settings(transport_pd):
     ideal = replace(transport_pd, loss_rate_per_s=0, screening_v_per_c=0)
-    assert (
-        provider(ideal, dc_path_resistance_ohm=0, series_resistance_ohm=0).range_for_er(
-            ER
-        )
-        == ob.PDRange()
+    assert provider(
+        ideal, dc_path_resistance_ohm=0, series_resistance_ohm=0
+    ).range_for_er(ER) == ob.PDRange(
+        static_p1_source="transport_dc", static_p1_absence="not_applicable"
     )
     zero_builtin = provider(
         transport_pd, built_in_voltage_v=0, dc_path_resistance_ohm=50_000
@@ -502,6 +503,89 @@ def test_example_18_calibrates_each_device_once(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "9.783345884" in out and "4.058822080" in out
     assert "0.000215287" in out and "0.000185260" in out
+
+
+def test_t03c_bare_point_does_not_solve_for_compression(device, monkeypatch):
+    _, pd = device
+    p = provider(pd)
+
+    def unexpected_solve(pd):
+        pytest.fail("A single point must not solve for static compression")
+
+    monkeypatch.setattr(terminal, "_static_p1_reference", unexpected_solve)
+    case = p.evaluate(levels(-8), frequency_hz=50e9)
+    assert case.static_p1_margin_db is None
+
+
+def test_t03c_transport_diagnostics_match_inverse_at_actual_bias_and_load(device):
+    _, pd = device
+    for r in (10, 500):
+        p = provider(pd, dc_path_resistance_ohm=r)
+        expected = replace(EXPECTED, dc_path_resistance_ohm=r)
+        pair = levels(-8)
+        diag = ob.static_p1_diagnostics(pair, p, expected=expected, frequency_hz=50e9)
+        s = search(p, expected=expected, limit_to_saturation=True)
+        assert diag.pd_range == s.pd_range
+        assert diag.pd_range.static_p1_status == "known"
+        assert diag.pd_range.static_p1_source == "transport_dc"
+        pc_w = diag.pd_range.static_p1_w
+        assert pc_w == pytest.approx(
+            levels(s.intervals[0].upper_dbm).p1_w, rel=1e-12, abs=0
+        )
+        assert diag.static_p1_margin_db == pytest.approx(
+            10 * log10(pc_w / pair.p1_w), abs=1e-12
+        )
+        assert ob.operating_point(pc_w, p.pd).dc_compression_db == pytest.approx(1)
+        if r == 10:
+            assert pc_w == pytest.approx(1e-3, rel=1e-12, abs=0)
+            assert diag.static_p1_margin_db == pytest.approx(6.743724225082, abs=1e-10)
+        else:
+            assert pc_w < 1e-3
+            with pytest.raises(ValueError, match="dc_path_resistance_ohm"):
+                ob.static_p1_diagnostics(pair, p, expected=EXPECTED, frequency_hz=50e9)
+
+
+def test_t08c_not_reached_only_within_verified_domain(
+    transport_conditions, transport_targets
+):
+    # B reaches the open bias limit before 1 dB at this DC resistance.
+    pd = ob.calibrate_transport_pd(
+        transport_conditions, transport_targets, loss_rate_per_s=1 / 20e-12
+    )
+    p = provider(pd, dc_path_resistance_ohm=50_000)
+    expected = replace(EXPECTED, dc_path_resistance_ohm=50_000)
+    s = search(p, expected=expected, target=1e-3, limit_to_saturation=True)
+    assert s.status == "completed" and s.limit_to_saturation
+    assert s.intervals == search(p, expected=expected, target=1e-3).intervals
+    (w,) = s.intervals
+    assert not w.upper_closed and w.upper_reasons == {"physical_limit"}
+    (edge,) = s.pd_range.level1.intervals
+    assert not edge.upper_closed
+    assert levels(w.upper_dbm).p1_w == pytest.approx(edge.upper_w, rel=1e-12, abs=0)
+    assert ob.operating_point(edge.upper_w * (1 - 1e-6), p.pd).dc_compression_db < 1
+    diag = ob.static_p1_diagnostics(
+        levels(-16), p, expected=expected, frequency_hz=50e9
+    )
+    assert diag.pd_range == s.pd_range
+    assert diag.pd_range.static_p1_status == "not_reached"
+    assert diag.pd_range.static_p1_w is diag.static_p1_margin_db is None
+    for power in (edge.upper_w, edge.upper_w * 2):
+        pair = ob.nrz_levels_from_p1_er(power, ER)
+        with pytest.raises(ValueError, match="outside.*level1"):
+            ob.static_p1_diagnostics(pair, p, expected=expected, frequency_hz=50e9)
+    assert (
+        search(p, expected=expected, limit_to_saturation=True, oma_dbm_min=-15).status
+        == "no_domain"
+    )
+
+
+def test_t08c_failed_static_solve_is_not_a_nonbinding_limit(transport_pd, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("static crossing failed")
+
+    monkeypatch.setattr("oma_ber.transport.brentq", fail)
+    with pytest.raises(RuntimeError, match="static crossing failed"):
+        search(provider(transport_pd), limit_to_saturation=True)
 
 
 def test_t08_static_reference_is_optional_and_depends_on_actual_conditions(device):

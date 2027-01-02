@@ -1,11 +1,47 @@
 """PD terminal interface and available optical powers at fixed conditions."""
 
 from dataclasses import dataclass
-from typing import Protocol
+from math import isclose
+from typing import Literal, Protocol
 
 from oma_ber._validation import require_non_negative, require_positive
-from oma_ber.modulation import NRZLevels
-from oma_ber.pd_types import Connection, PDCase
+from oma_ber.modulation import _REL_TOL, NRZLevels, _checked, nrz_levels_from_oma_er
+from oma_ber.pd_types import Connection, PDCase, _require_connection, _require_label
+from oma_ber.saturation import _margin_db
+from oma_ber.units import dbm_to_watt, watt_to_dbm
+
+
+def _near_power_edge(power_w: float, edge_w: float) -> bool:
+    """Optical conversion roundoff [W] with no absolute floor (plan §3.1)."""
+    return isclose(power_w, edge_w, rel_tol=_REL_TOL)
+
+
+def _projected_gap_edge_w(
+    levels: NRZLevels, stage: str, left_w: float, right_w: float
+) -> float | None:
+    """Recover a unique gap edge [W] only for its exact OMA [dBm] round trip."""
+
+    def power(pair: NRZLevels) -> float:
+        return {"level0": pair.p0_w, "level1": pair.p1_w, "average": pair.pavg_w}[stage]
+
+    power_w = power(levels)
+    candidates = [
+        w for w in (left_w, right_w) if w > 0 and _near_power_edge(power_w, w)
+    ]
+    if not candidates:
+        return None
+    # Use the same fixed-ER projection as _power_axis. A nearby power in
+    # a hole cannot be assigned to either piece by relative error alone.
+    ratio = power(nrz_levels_from_oma_er(1.0, levels.er_db))
+    matches = [
+        w for w in candidates if dbm_to_watt(watt_to_dbm(w / ratio)) == levels.oma_w
+    ]
+    if (
+        len(matches) == 1
+        and nrz_levels_from_oma_er(levels.oma_w, levels.er_db) == levels
+    ):
+        return matches[0]
+    return None
 
 
 class PDPointError(ValueError):
@@ -59,6 +95,15 @@ class PowerInterval:
                     "A power boundary needs calibration or physical_limit."
                 )
 
+    def _contains_w(self, power_w: float) -> bool:
+        return (
+            power_w > self.lower_w or (self.lower_closed and power_w == self.lower_w)
+        ) and (
+            self.upper_w is None
+            or power_w < self.upper_w
+            or (self.upper_closed and power_w == self.upper_w)
+        )
+
 
 @dataclass(frozen=True)
 class PowerDomain:
@@ -92,13 +137,26 @@ class PowerDomain:
         if any(a >= b for a, b in zip(self.knots_w, self.knots_w[1:])):
             raise ValueError("knots_w must increase strictly [W].")
 
+    def _contains_w(self, power_w: float) -> bool:
+        """Allow roundoff only beyond an included outer edge, never in a gap."""
+        if not self.intervals:
+            return False
+        lower, upper = self.intervals[0].lower_w, self.intervals[-1].upper_w
+        if power_w < lower and _near_power_edge(power_w, lower):
+            power_w = lower
+        if upper is not None and power_w > upper and _near_power_edge(power_w, upper):
+            power_w = upper
+        return any(i._contains_w(power_w) for i in self.intervals)
+
 
 @dataclass(frozen=True, kw_only=True)
 class PDRange:
     """Availability, separate optical ratings and optional static P1 point [W].
 
     Evaluated for fixed ER [dB], frequency [Hz] and acquisition conditions.
-    A static 1 dB point alone does not impose a rating.
+    A static 1 dB point alone does not impose a rating. Without a point,
+    the default is unknown. Only declare not_reached when the source
+    establishes less than 1 dB compression throughout level1 [W].
     """
 
     level0: PowerDomain = PowerDomain()
@@ -107,6 +165,8 @@ class PDRange:
     max_level1_power_w: float | None = None
     max_average_power_w: float | None = None
     static_p1_w: float | None = None
+    static_p1_source: str = "provider"
+    static_p1_absence: Literal["not_reached", "not_applicable"] | None = None
 
     def __post_init__(self) -> None:
         if not all(
@@ -117,6 +177,21 @@ class PDRange:
             value = getattr(self, name)
             if value is not None:
                 require_positive(value, f"{name} [W]")
+        _require_label(self.static_p1_source, "static_p1_source")
+        if self.static_p1_absence is not None:
+            if self.static_p1_absence not in ("not_reached", "not_applicable"):
+                raise ValueError("Invalid static_p1_absence.")
+            if self.static_p1_w is not None:
+                raise ValueError("static_p1_absence conflicts with static_p1_w [W].")
+
+    @property
+    def static_p1_status(
+        self,
+    ) -> Literal["known", "unknown", "not_reached", "not_applicable"]:
+        """Status of the static 1 dB point [W] within the level-1 domain."""
+        if self.static_p1_w is not None:
+            return "known"
+        return self.static_p1_absence or "unknown"
 
 
 class RangedPDProvider(PDProvider, Protocol):
@@ -127,3 +202,63 @@ class RangedPDProvider(PDProvider, Protocol):
     ) -> PDRange:
         """Return available powers [W] at ER [dB] and signal frequency [Hz]."""
         ...
+
+
+def _range_for_er(
+    provider: RangedPDProvider, er_db: float, frequency_hz: float | None
+) -> PDRange:
+    if not callable(getattr(provider, "range_for_er", None)):
+        raise ValueError("A provider with range_for_er is required.")
+    data = provider.range_for_er(er_db, frequency_hz=frequency_hz)
+    if not isinstance(data, PDRange):
+        raise ValueError("range_for_er must return PDRange [W].")
+    return data
+
+
+@dataclass(frozen=True)
+class StaticP1Diagnostics:
+    """Static compression evidence and level-1 input [W] at one operating point."""
+
+    pd_range: PDRange
+    p1_w: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.pd_range, PDRange):
+            raise ValueError("pd_range must be a PDRange [W].")
+        require_positive(self.p1_w, "p1_w [W]")
+        if not self.pd_range.level1._contains_w(self.p1_w):
+            raise ValueError("p1_w [W] is outside the declared level1 domain.")
+
+    @property
+    def static_p1_margin_db(self) -> float | None:
+        """Return 10 log10(Pc/P1) [dB] only for a known static point [W]."""
+        return _margin_db(self.pd_range.static_p1_w, self.p1_w)
+
+
+def static_p1_diagnostics(
+    levels: NRZLevels,
+    provider: RangedPDProvider,
+    *,
+    expected: Connection,
+    frequency_hz: float | None = None,
+) -> StaticP1Diagnostics:
+    """Request the range and static margin [dB] for a level pair [W].
+
+    Use the same provider, ER [dB] and optional signal frequency [Hz] as
+    the inverse search. This checks level 1 only, independent of ratings.
+    If a projected closed edge rounds into a gap, report its original power [W].
+    """
+    _checked(levels)
+    _require_connection(expected)
+    expected.require_match(getattr(provider, "connection", None))
+    if frequency_hz is not None:
+        require_non_negative(frequency_hz, "frequency_hz [Hz]")
+    data = _range_for_er(provider, levels.er_db, frequency_hz)
+    pieces = data.level1.intervals
+    for left, right in zip(pieces, pieces[1:]):
+        if left.upper_w is not None and left.upper_w < levels.p1_w < right.lower_w:
+            edge = _projected_gap_edge_w(levels, "level1", left.upper_w, right.lower_w)
+            if edge is not None:
+                return StaticP1Diagnostics(data, edge)
+            break
+    return StaticP1Diagnostics(data, levels.p1_w)

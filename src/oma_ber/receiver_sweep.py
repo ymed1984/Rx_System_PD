@@ -1,11 +1,20 @@
 """Sweep PD-input OMA through the same terminal and RX paths as a single point."""
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from oma_ber._validation import require_scalar
+from oma_ber._oma_domain import _project
+from oma_ber._oma_solver import _active_electrical
+from oma_ber._validation import require_positive, require_scalar
+from oma_ber.applicability import (
+    ApplicabilityReport,
+    PDApplicability,
+    Purpose,
+    _report,
+    _violations,
+)
 from oma_ber.modulation import nrz_levels_from_oma_er
-from oma_ber.pd_range import PDProvider
+from oma_ber.pd_range import PDProvider, PDRange, RangedPDProvider, _range_for_er
 from oma_ber.pd_types import Connection, PDCase, _require_connection
 from oma_ber.receiver import Receiver
 from oma_ber.rx_analysis import ReceiverResult, evaluate_receiver
@@ -19,6 +28,18 @@ class ReceiverPoint:
     oma_dbm: float
     case: PDCase
     result: ReceiverResult
+
+
+@dataclass(frozen=True)
+class PointAssessment:
+    """One OMA [dBm] with the scope and any reasons for excluding it."""
+
+    oma_dbm: float
+    pd_range: PDRange
+    applicability: ApplicabilityReport
+    point: ReceiverPoint | None
+    reasons: frozenset[str]
+    boundary_reasons: frozenset[str] = frozenset()
 
 
 def _frequency(
@@ -53,6 +74,70 @@ def _case(
             "Provider must return a PDCase for the requested optical levels [W]."
         )
     return case
+
+
+def receiver_point_dbm(
+    oma_dbm: float,
+    er_db: float,
+    provider: RangedPDProvider,
+    rx: Receiver,
+    *,
+    expected: Connection,
+    purpose: Purpose = "exploration",
+    applicability: PDApplicability | None = None,
+    limit_to_saturation: bool = False,
+) -> PointAssessment:
+    """Check one PD-input OMA [dBm] at fixed ER [dB] against the inverse domains.
+
+    Returns a point only inside the requested scope. As in a direct single
+    evaluation, an invalid NRZ decision or a failed solve raises.
+    Inspect applicability.provenance_reasons separately for design use.
+    """
+    frequency_hz = _frequency(provider, expected, rx, er_db)
+    require_scalar(oma_dbm, "oma_dbm [dBm]")
+    try:
+        require_positive(dbm_to_watt(float(oma_dbm)), "OMA [W]")
+    except OverflowError as exc:
+        raise ValueError("oma_dbm exceeds the representable power range.") from exc
+    if not isinstance(limit_to_saturation, bool):
+        raise ValueError("limit_to_saturation must be a boolean.")
+    data = _range_for_er(provider, er_db, frequency_hz)
+    report = _report(
+        purpose,
+        applicability,
+        expected,
+        frequency_hz,
+        er_db,
+        rx,
+        provider,
+    )
+    domains, excluded, _ = _project(
+        data,
+        er_db,
+        oma_dbm,
+        oma_dbm,
+        limit_to_saturation,
+        restrictions=report.restrictions,
+    )
+    if not domains:
+        reasons = frozenset().union(
+            *(s.lower_reasons | s.upper_reasons for s in excluded)
+        )
+        return PointAssessment(oma_dbm, data, report, None, reasons - {"search"})
+    case = _case(oma_dbm, er_db, provider, frequency_hz)
+    report = replace(report, acquisitions=frozenset({case.acquisition}))
+    electrical = report._electrical(case)
+    violations = _violations(electrical)
+    if violations:
+        expected.require_match(case.connection)
+        return PointAssessment(oma_dbm, data, report, None, violations)
+    point = ReceiverPoint(oma_dbm, case, evaluate_receiver(case, rx, expected=expected))
+    active = _active_electrical(electrical)
+    for span in domains:
+        active |= span.lower_reasons | span.upper_reasons
+    return PointAssessment(
+        oma_dbm, data, report, point, frozenset(), active - {"search"}
+    )
 
 
 def receiver_sweep_oma(

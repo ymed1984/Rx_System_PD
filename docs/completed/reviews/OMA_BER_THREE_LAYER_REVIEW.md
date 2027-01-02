@@ -1,6 +1,8 @@
 # RX_System_PD　3層化実装計画の独立設計レビュー
 
-2026年12月28日 ｜ 対象 [3層化計画 v0.1](../execplans/OMA_BER_THREE_LAYER_EXECPLAN.md) ｜ `feature/oma-ber-mvp`、`b92ad40` とローカル変更を含む作業ツリー
+> **完了資料**　作成時の記録です。現在の実装状況は [実装と試験の一覧](../../execplans/OMA_BER_THREE_LAYER_EXECPLAN.md#revision-v06)、移動前の場所は [完了資料一覧](../README.md) を参照してください。
+
+2026年12月28日 ｜ 対象 [3層化計画 v0.1](../../execplans/OMA_BER_THREE_LAYER_EXECPLAN.md) ｜ `feature/oma-ber-mvp`、`b92ad40` とローカル変更を含む作業ツリー
 
 ## 1. エグゼクティブサマリー
 
@@ -23,10 +25,10 @@
 
 ### 2.1 何を確認したか
 
-指定順に [AGENTS.md](../../AGENTS.md)、[引き継ぎ書](../SESSION_HANDOFF.md)、[主計画](../execplans/OMA_BER_THREE_LAYER_EXECPLAN.md)、[Level 2モデル](../PD_LEVEL2_MODEL.md)、[Phase 3](../PD_LEVEL2_PHASE3.md)、[Level 2計画](../execplans/OMA_BER_PD_LEVEL2_EXECPLAN.md)、[物理原理](../OMA_BER_PHYSICS.md)、[実装ガイド](../OMA_BER_IMPLEMENTATION.md)を確認した。以下、章番号だけの「計画」は主計画を指す。コードの行番号は調査時点。
+指定順に [AGENTS.md](../../../AGENTS.md)、[引き継ぎ書](../../SESSION_HANDOFF.md)、[主計画](../../execplans/OMA_BER_THREE_LAYER_EXECPLAN.md)、[Level 2モデル](../../PD_LEVEL2_MODEL.md)、[Phase 3](../../PD_LEVEL2_PHASE3.md)、[Level 2計画](../../execplans/OMA_BER_PD_LEVEL2_EXECPLAN.md)、[物理原理](../../OMA_BER_PHYSICS.md)、[実装ガイド](../../OMA_BER_IMPLEMENTATION.md)を確認した。以下、章番号だけの「計画」は主計画を指す。コードの行番号は調査時点。
 
 - `git status --short --branch --untracked-files=all`、`git log -1 --oneline`、`git diff --stat`、`git diff --cached --stat` を確認。開始時は追跡済み5ファイル変更、130行追加・2行削除、ステージ済みなし、未追跡28ファイル。HEADの件名は `Document OMA-to-BER physics and reproducible receiver calculations in Japanese`。
-- 追跡差分はREADME、公開API、帯域処理、2個の `.DS_Store`。未追跡の文書7、実行例・補助5、ソース5、テスト・fixture 8、PNG 3を別に確認。特に [rf.py](../../src/oma_ber/rf.py)、[transport.py](../../src/oma_ber/transport.py)、[transport_rf.py](../../src/oma_ber/transport_rf.py)、[transport_calibration.py](../../src/oma_ber/transport_calibration.py)、[transport_fit.py](../../src/oma_ber/transport_fit.py) と例11〜13はHEADだけでは評価できない。
+- 追跡差分はREADME、公開API、帯域処理、2個の `.DS_Store`。未追跡の文書7、実行例・補助5、ソース5、テスト・fixture 8、PNG 3を別に確認。特に [rf.py](../../../src/oma_ber/rf.py)、[transport.py](../../../src/oma_ber/transport.py)、[transport_rf.py](../../../src/oma_ber/transport_rf.py)、[transport_calibration.py](../../../src/oma_ber/transport_calibration.py)、[transport_fit.py](../../../src/oma_ber/transport_fit.py) と例11〜13はHEADだけでは評価できない。
 - リポジトリ外の一時環境を `uv run --frozen --offline` で構築。CPython 3.12.16、`MPLBACKEND=Agg` で `python -m pytest -q -p no:cacheprovider` **405件成功**、`ruff check --no-cache .` と `git diff --check` 成功。ルートから `examples/[0-9]*.py` の12本すべてが正常終了。未追跡の3図は別の一時出力先で再生成し、既存PNGとバイト一致。計画9.3のコードも実行した。
 - 4.6節および4.7節前半の独立計算では既存パッケージと別に式を評価した。例13は既存フィットとテストの再実行、4.7節の設計比較は現行の単点関数を使った追加試算であり、独立検証とは区分する。実測、規格適合性、回路の過負荷限界は未評価。
 
@@ -55,7 +57,7 @@
 
 計画1〜2章で探索が層1主導、層3が任意である点は妥当。固定値・表・等価モデルは層2で同列に選べる。**光条件の生成は既存の `modulation.py` と `link_budget.py` に置く共通関数で足りる。** 層2から呼べるようにして、PDの構成則からは独立させる。`P1=Pc` はPDが供給する値を使う試験シナリオである。ERと合わせる責任は利用側に置く。
 
-[TransportPD](../../src/oma_ber/transport.py#L92) は**層2の等価モデル**が妥当。内部状態を持つが、3設計値と別の拘束条件から有効係数を校正し、外部に返す主量は光電流と負荷電流応答である。電荷・有効電界は層2の診断として公開してよい。`OperatingPoint.pd` まで層1へ渡す必要はない。将来、物理的に拘束した速度則や暗電流則だけを層3から取り込める。既存の「Level 2」はモデル名、「層2」は責務名として維持する。
+[TransportPD](../../../src/oma_ber/transport.py#L92) は**層2の等価モデル**が妥当。内部状態を持つが、3設計値と別の拘束条件から有効係数を校正し、外部に返す主量は光電流と負荷電流応答である。電荷・有効電界は層2の診断として公開してよい。`OperatingPoint.pd` まで層1へ渡す必要はない。将来、物理的に拘束した速度則や暗電流則だけを層3から取り込める。既存の「Level 2」はモデル名、「層2」は責務名として維持する。
 
 ### 3.2 代替案との比較
 
@@ -90,7 +92,7 @@ m=\frac{E-1}{E+1},\quad \bar P=\frac{A}{2m},\quad P_{0,1}=\bar P\mp A/2.
 | PD総電流 | 固定暗電流なら差は同じ、比は $(I_1+I_d)/(I_0+I_d)$ | $I_d$ の増加で比は1へ近づく。回路のDC降下まで変われば光電流自体も変わる |
 | 判定面 | スカラー近似で差は $G\Delta I$ | オフセット除去・AC結合後の電流比には光ERの意味がない |
 
-`pd_input_oma_dbm` は損失とマージンを減算する。リンク予算上の余裕を一律に仮想減衰器として入れると高入力を見落とす。例えばER 6 dBで損失反映後のOMA −1 dBmなら光1は **1.0608 mW**。さらに感度用余裕1 dBを引いた −2 dBmでは **0.8426 mW** となり、仮に光1の設計境界が1 mWなら判定が逆転する。低側は送信最小・損失最大、高側は送信最大・損失最小を別ケースとする。[既存の物理原理](../OMA_BER_PHYSICS.md) の注意を主計画にも引き継ぐ。
+`pd_input_oma_dbm` は損失とマージンを減算する。リンク予算上の余裕を一律に仮想減衰器として入れると高入力を見落とす。例えばER 6 dBで損失反映後のOMA −1 dBmなら光1は **1.0608 mW**。さらに感度用余裕1 dBを引いた −2 dBmでは **0.8426 mW** となり、仮に光1の設計境界が1 mWなら判定が逆転する。低側は送信最小・損失最大、高側は送信最大・損失最小を別ケースとする。[既存の物理原理](../../OMA_BER_PHYSICS.md) の注意を主計画にも引き継ぐ。
 
 **対数の規約。** $P[\mathrm W]=10^{-3}10^{P_{\rm dBm}/10}$。OMAのdBmはWで差を求めてから $10\log_{10}(A/1\,\mathrm{mW})$ とする。レベルのdBm差はER。光パワー比、同じ単位のPSD比、電力比は10 log、同一基準での電流振幅比は20 log。静的圧縮も本計画が選んだ電流振幅規約に従う。光入力ペナルティには、目標BERを満たす2つのOMAのdBm差を使う。
 
@@ -181,7 +183,7 @@ H(s;P,R)=\frac{R_g a_Q}{(s+b+a_Q)(1+sRC)+R b_V(s+b)},\quad s=j2\pi f .
 Q_{\rm rx}=\frac{G\Delta I}{\sigma_0+\sigma_1}.
 ```
 
-微分は $(f_1-f_0)/2$。区間 $[\mu_0,\mu_1]$ で $z_0^2-z_1^2=2\ln(\sigma_1/\sigma_0)$ の交点、なければ最良端点を選ぶ [optimum_threshold](../../src/oma_ber/ber.py#L57) の符号・方向は正しい。ここで $f_i$ は各密度、$z_i$ は上の右裾の引数。これは**平均間に制約した単一しきい値**の最適化。異分散での無制約の尤度判定とは区別する。$\mathcal Q(Q_{\rm rx})$ は両誤り確率を等しくした値で、一般に最適BERとは異なる。[NISTの正規分布](https://www.itl.nist.gov/div898/handbook/eda/section3/eda3661.htm) に基づく。
+微分は $(f_1-f_0)/2$。区間 $[\mu_0,\mu_1]$ で $z_0^2-z_1^2=2\ln(\sigma_1/\sigma_0)$ の交点、なければ最良端点を選ぶ [optimum_threshold](../../../src/oma_ber/ber.py#L57) の符号・方向は正しい。ここで $f_i$ は各密度、$z_i$ は上の右裾の引数。これは**平均間に制約した単一しきい値**の最適化。異分散での無制約の尤度判定とは区別する。$\mathcal Q(Q_{\rm rx})$ は両誤り確率を等しくした値で、一般に最適BERとは異なる。[NISTの正規分布](https://www.itl.nist.gov/div898/handbook/eda/section3/eda3661.htm) に基づく。
 
 <a id="numerics"></a>
 
@@ -222,16 +224,16 @@ $\Delta I=141.56264089$ µA、$G=0.8479983040$、$G\Delta I=120.04487939$ µA。
 
 | 照合条件 | 独立計算 | 現行との対応 |
 |---|---|---|
-| [例04](../../examples/04_required_oma.py)、線形、レートなし、目標 $10^{-6}$ | −17.169077139 dBm | 標準出力は −17.17 dBm。計画の −17.169 は内部値の丸め |
-| [例10](../../examples/10_plot_pd_bandwidth.py)、100 GBd、25 GHz雑音帯域 | −12.087758472〜−8.656314937 dBm | W–Hzで線形補間。両端ともBER境界 |
-| [例11](../../examples/11_plot_pd_rf.py#L59)、100 GBd、50 GHz雑音帯域 | −13.603573289〜−1.939812755 dBm | 下端はBER。例内で電流差1 dBを別に解き、`oma_dbm_max` に渡すため上端の返却理由は `search` |
+| [例04](../../../examples/04_required_oma.py)、線形、レートなし、目標 $10^{-6}$ | −17.169077139 dBm | 標準出力は −17.17 dBm。計画の −17.169 は内部値の丸め |
+| [例10](../../../examples/10_plot_pd_bandwidth.py)、100 GBd、25 GHz雑音帯域 | −12.087758472〜−8.656314937 dBm | W–Hzで線形補間。両端ともBER境界 |
+| [例11](../../../examples/11_plot_pd_rf.py#L59)、100 GBd、50 GHz雑音帯域 | −13.603573289〜−1.939812755 dBm | 下端はBER。例内で電流差1 dBを別に解き、`oma_dbm_max` に渡すため上端の返却理由は `search` |
 | 例11で `limit_to_saturation=True` のみ | 上端 −1.256275775 dBm | `saturation` は $P_1=P_c$。既定では制限せず +10 dBmの探索端まで成立。定格保証はない |
 
 例11の50 GHzで帯域係数を誤って2回掛けると、他を固定した必要OMAは −12.83698 dBm、正しい値から約 **+0.767 dB** ずれる。振幅損失 $-20\log_{10}G=1.4321$ dBをOMAペナルティとする換算も誤る。実際に係数を無効にした −14.36086 dBmとの差は約0.757 dBである。
 
 ### 4.7 等価モデルの独立検算と設計比較
 
-**別解による検算。** [例12の条件](../../examples/12_pd_transport.py) を用いた。$R_s=R_D=10$ Ω、$R_L=50$ Ω、$C=20$ fF、$R_A C=1.2$ ps。80 GHzでの半電力条件 $(1+\omega^2\tau_0^2)(1+\omega^2R_A^2 C^2)=2$ を二分し $\tau_0=1.358735954$ ps。必要条件は $C<1/(2\pi f_0R_A)=33.16$ fF。この例の抵抗を50 Ωだけにすると39.79 fFになり、上限を過大評価する。
+**別解による検算。** [例12の条件](../../../examples/12_pd_transport.py) を用いた。$R_s=R_D=10$ Ω、$R_L=50$ Ω、$C=20$ fF、$R_A C=1.2$ ps。80 GHzでの半電力条件 $(1+\omega^2\tau_0^2)(1+\omega^2R_A^2 C^2)=2$ を二分し $\tau_0=1.358735954$ ps。必要条件は $C<1/(2\pi f_0R_A)=33.16$ fF。この例の抵抗を50 Ωだけにすると39.79 fFになり、上限を過大評価する。
 
 損失時間8 / 20 ps、速度指数1として、静的圧縮点で必要な電流を満たす遮蔽係数を数値的に逆算した。順算は実装の電荷増分の代わりに $I\in[0,R_g P]$ を未知とし、$Q_c=(R_gP-I)/b$、$V_j=V_R-R_D I$ を電流則に代入した。今回は $b>0$、暗電流0 A。偏微分を複素ステップで求め、2行の小信号節点方程式を直接解いた。0 Hz基準の半電力点と低入力基準のRF圧縮点を別々に探索した。
 
@@ -286,7 +288,7 @@ C\,\dot V_j=\frac{V_R+(R_A-R_D)\langle I\rangle-V_j}{R_A}-I(t).
 
 `frequency_hz=None` は信号帯域を評価しない指定、0 HzはRF負荷を維持した極限、正値は指定周波数。いずれも未取得とは違う。レートなしで信号利得1が許されるケースと、`bandwidth_curve` があってレートが必須のケースを区別する。雑音だけの評価は信号応答を要求しない。単点の再利用は条件が同一で、変更したのが解析上独立なTIA雑音密度や共通 $B_n$ だけの場合に限る。
 
-**不足する照合相手。** 現行 [Receiver](../../src/oma_ber/receiver.py#L9) は4項目だけで、接続条件がない。`case` 側への出典記録と `frequency_hz` の照合だけでは、50 Ω測定値と異なるTIAを組み合わせても検出できない。呼び出し側が期待する接続を渡し、供給側の条件と照合する。仕様不明の既存例は専用の仮定として再現し、2つの「不明」を一致の証拠にしない。回路の再計算に必要な情報がない場合は別負荷での比較を停止する。
+**不足する照合相手。** 現行 [Receiver](../../../src/oma_ber/receiver.py#L9) は4項目だけで、接続条件がない。`case` 側への出典記録と `frequency_hz` の照合だけでは、50 Ω測定値と異なるTIAを組み合わせても検出できない。呼び出し側が期待する接続を渡し、供給側の条件と照合する。仕様不明の既存例は専用の仮定として再現し、2つの「不明」を一致の証拠にしない。回路の再計算に必要な情報がない場合は別負荷での比較を停止する。
 
 ### 5.2 層3 → 層2の境界と暗電流の自己無撞着性
 
@@ -320,25 +322,25 @@ I_t=F(P,V_j)+D(V_j),\quad V_j=V_R-R_D I_t,\quad
 
 ### 6.1 依存と互換性
 
-- [sweep.py 31〜139行](../../src/oma_ber/sweep.py#L31) に変換、静的電流、雑音、応答、しきい値、出力辞書が集中する。ここを互換窓口に縮める方針は妥当。`ber.py` はPDに依存せず、そのまま維持できる。`bandwidth._validate_bandwidth_inputs` の組合せ検証は互換窓口または層1へ移す。
-- [noise.total_noise_rms_a](../../src/oma_ber/noise.py#L68) は光パワーと電流を独立に受け取る。試しに例11のPD、RXで0 W・0 Aなら2.23607 µA、0 W・1 mAでも例外にならず4.58495 µAとなる。公開関数の既存挙動を保持しつつ、新しい経路は同一点で生成した量をまとめて渡す。旧APIに渡された電流を勝手に再計算して置換しない。
+- [sweep.py 31〜139行](../../../src/oma_ber/sweep.py#L31) に変換、静的電流、雑音、応答、しきい値、出力辞書が集中する。ここを互換窓口に縮める方針は妥当。`ber.py` はPDに依存せず、そのまま維持できる。`bandwidth._validate_bandwidth_inputs` の組合せ検証は互換窓口または層1へ移す。
+- [noise.total_noise_rms_a](../../../src/oma_ber/noise.py#L68) は光パワーと電流を独立に受け取る。試しに例11のPD、RXで0 W・0 Aなら2.23607 µA、0 W・1 mAでも例外にならず4.58495 µAとなる。公開関数の既存挙動を保持しつつ、新しい経路は同一点で生成した量をまとめて渡す。旧APIに渡された電流を勝手に再計算して置換しない。
 - `Q_E` の定義を依存のない場所に一元化し、従来の `oma_ber.noise.Q_E` と `oma_ber.Q_E` からも参照可能にする。`pd_noise → noise → pd_noise` や、実装から一括再公開用 `__init__.py` を逆参照する循環を避ける。理想ショット2項だけなら新規の汎用雑音クラス群は不要。
 - 古いコンストラクタ、引数順、既定値、戻り値の型・辞書キー26個・単位・`None` の意味・例外規約を固定する。`sweep_oma` の順序と重複、`optimize_threshold=False`、`oma_power_limit_dbm` の静的制限既定Trueに対し、2つのBER逆算ではFalseである違いも維持する。
 - 図やファイル操作を計算モジュールから分けた現状は適切。例11〜13は保存を明示した場合だけ描画結果を書き込む。後続も読み込み、単位変換、データ検証、純粋な数値計算を分離する。
 
 ### 6.2 精度、例外、探索
 
-[NRZLevels](../../src/oma_ber/modulation.py#L10) は凍結されているが、`NRZLevels(0, 0, 1, 1, 1, 6)` が作れる。Providerが外から受け取る時点で、順序、平均、差、比、dB整合を検証する。ERが1に近いときは $E-1=\operatorname{expm1}(\ln(10)ER_{\rm dB}/10)$、逆は `log1p` が有効。`er_db=1e-14`、OMA $10^{-15}$ Wの数値試験で現行の $P_0$ は安定式より約3.70%大きい。`er_db=4000` では `OverflowError`。実用域の性能問題ではないが、導出量が表現できないときには単位付き `ValueError` とし、有限ERのまま0 Wに丸めない。
+[NRZLevels](../../../src/oma_ber/modulation.py#L10) は凍結されているが、`NRZLevels(0, 0, 1, 1, 1, 6)` が作れる。Providerが外から受け取る時点で、順序、平均、差、比、dB整合を検証する。ERが1に近いときは $E-1=\operatorname{expm1}(\ln(10)ER_{\rm dB}/10)$、逆は `log1p` が有効。`er_db=1e-14`、OMA $10^{-15}$ Wの数値試験で現行の $P_0$ は安定式より約3.70%大きい。`er_db=4000` では `OverflowError`。実用域の性能問題ではないが、導出量が表現できないときには単位付き `ValueError` とし、有限ERのまま0 Wに丸めない。
 
-[静的差の有理化](../../src/oma_ber/saturation.py#L44) と [判定の原点移動](../../src/oma_ber/sweep.py#L90) は維持する。深い飽和で丸め後の2電流が等しくても `delta_i_a` が正になり得るため、単純な一致検査で拒否しない。線形なら $R_0A$、Transportで端点が近いときは同一経路の $\int_{P_0}^{P_1}r(P)\,dP$ と照合する。表では補間した電流と微分に整合性が必要。正の差が表現不能な場合、逆転した場合、不正データを別扱いにする。極小BERは必要に応じて対数裾確率で照合する。
+[静的差の有理化](../../../src/oma_ber/saturation.py#L44) と [判定の原点移動](../../../src/oma_ber/sweep.py#L90) は維持する。深い飽和で丸め後の2電流が等しくても `delta_i_a` が正になり得るため、単純な一致検査で拒否しない。線形なら $R_0A$、Transportで端点が近いときは同一経路の $\int_{P_0}^{P_1}r(P)\,dP$ と照合する。表では補間した電流と微分に整合性が必要。正の差が表現不能な場合、逆転した場合、不正データを別扱いにする。極小BERは必要に応じて対数裾確率で照合する。
 
-**探索の反例。** [`_sample_ber`](../../src/oma_ber/sweep.py#L186) に、$x$ をdBmの数値とした次の合成関数を0〜1で渡した。
+**探索の反例。** [`_sample_ber`](../../../src/oma_ber/sweep.py#L186) に、$x$ をdBmの数値とした次の合成関数を0〜1で渡した。
 
 ```math
 b(x)=10^{-9}(1+x/10)\left[1-0.9999\exp\left(-((x-0.375)/0.01)^2\right)\right].
 ```
 
-返った5点は0.25 dB刻みですべて $10^{-9}$ 以上だが、$b(0.375)=1.0375\times10^{-13}$。目標 $10^{-12}$ を満たす小区間が標本から消えた。これは任意Providerへの拡張に対する反例で、現行の静的PDや例10で取りこぼしたという主張ではない。根の精度と根を発見する能力は別である。[実装ガイド](../OMA_BER_IMPLEMENTATION.md) の有限標本の留保を新APIにも引き継ぐ。
+返った5点は0.25 dB刻みですべて $10^{-9}$ 以上だが、$b(0.375)=1.0375\times10^{-13}$。目標 $10^{-12}$ を満たす小区間が標本から消えた。これは任意Providerへの拡張に対する反例で、現行の静的PDや例10で取りこぼしたという主張ではない。根の精度と根を発見する能力は別である。[実装ガイド](../../OMA_BER_IMPLEMENTATION.md) の有限標本の留保を新APIにも引き継ぐ。
 
 | 状況 | 新経路の推奨動作 |
 |---|---|
@@ -352,7 +354,7 @@ b(x)=10^{-9}(1+x/10)\left[1-0.9999\exp\left(-((x-0.375)/0.01)^2\right)\right].
 
 ### 6.3 校正と将来の拡張
 
-[fit_transport_pd](../../src/oma_ber/transport_fit.py#L118) は対数係数、生成係数の量子上限、複数初期値、失敗した試行、特異値を扱う。DCを1動作点1回、複素応答を実部・虚部別に使うため、同じデータ由来の帯域・圧縮点を重複して重み付けしない。例13は1素子あたり $2\times6\times(1+2\times5)=132$ 残差。1.2 / 1.8 Vで校正し、1.5 Vで検証。A/Bの規格化RMS 1.0026 / 0.9509、ランク4/4、50 GHz点の検証誤差 −0.00188 / +0.00890 dBを再現した。これは固定回路・速度則、同一モデル、内挿条件での局所識別性である。
+[fit_transport_pd](../../../src/oma_ber/transport_fit.py#L118) は対数係数、生成係数の量子上限、複数初期値、失敗した試行、特異値を扱う。DCを1動作点1回、複素応答を実部・虚部別に使うため、同じデータ由来の帯域・圧縮点を重複して重み付けしない。例13は1素子あたり $2\times6\times(1+2\times5)=132$ 残差。1.2 / 1.8 Vで校正し、1.5 Vで検証。A/Bの規格化RMS 1.0026 / 0.9509、ランク4/4、50 GHz点の検証誤差 −0.00188 / +0.00890 dBを再現した。これは固定回路・速度則、同一モデル、内挿条件での局所識別性である。
 
 `_residuals` は各試料の `bias_v` のみを変え、暗電流・容量等を固定する。現状の合成試験には合う。実測の共通光パワー誤差、位相遅延、複素成分の相関、電圧依存容量を無視すると、輸送係数が測定誤差を吸収する。実測取込時には生観測とモデル入力を分け、暗補正後に測定誤差で負となった値を無条件に0へ切り上げない。必要なら共分散で残差を白色化する。
 
@@ -531,7 +533,7 @@ def evaluate_receiver(case: PDCase, rx: Receiver, *,
 
 ### 10.1 既存試験の評価
 
-[`test_sweep.py`](../../tests/test_sweep.py) の1601点の線形掃引、[`test_saturation.py`](../../tests/test_saturation.py) の有理化・狭い窓と接点、[`test_bandwidth.py`](../../tests/test_bandwidth.py) の急峻な帯域変化による複数区間は移行時に特に価値がある。[`test_rf.py`](../../tests/test_rf.py) の基本波直接射影、[`test_transport.py`](../../tests/test_transport.py) の収支と中心差分、[`test_transport_rf.py`](../../tests/test_transport_rf.py) の節点連立解と失敗注入、[`test_transport_fit.py`](../../tests/test_transport_fit.py) の識別不能例も維持する。これらはモデル内の矛盾を検出できる。一方、同じ仮定から生成したデータでの一致は物理仮説を検証しない。
+[`test_sweep.py`](../../../tests/test_sweep.py) の1601点の線形掃引、[`test_saturation.py`](../../../tests/test_saturation.py) の有理化・狭い窓と接点、[`test_bandwidth.py`](../../../tests/test_bandwidth.py) の急峻な帯域変化による複数区間は移行時に特に価値がある。[`test_rf.py`](../../../tests/test_rf.py) の基本波直接射影、[`test_transport.py`](../../../tests/test_transport.py) の収支と中心差分、[`test_transport_rf.py`](../../../tests/test_transport_rf.py) の節点連立解と失敗注入、[`test_transport_fit.py`](../../../tests/test_transport_fit.py) の識別不能例も維持する。これらはモデル内の矛盾を検出できる。一方、同じ仮定から生成したデータでの一致は物理仮説を検証しない。
 
 ### 10.2 追加試験と合格条件
 

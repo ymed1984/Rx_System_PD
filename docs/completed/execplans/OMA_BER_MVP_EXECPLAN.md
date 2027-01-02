@@ -1,5 +1,7 @@
 # OMA-to-BER / PD Analysis Tool MVP ExecPlan
 
+> **完了資料**　作成時の記録です。現在の実装状況は [実装と試験の一覧](../../execplans/OMA_BER_THREE_LAYER_EXECPLAN.md#revision-v06)、移動前の場所は [完了資料一覧](../README.md) を参照してください。
+
 ## Purpose
 
 Build a Python package that calculates BER from optical OMA for a Si photonics photodiode receiver model.

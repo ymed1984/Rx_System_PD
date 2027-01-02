@@ -5,6 +5,7 @@ from importlib import import_module
 from math import log10
 from pathlib import Path
 import sys
+from typing import Literal
 
 from scipy.optimize import brentq
 
@@ -75,17 +76,39 @@ def rf_1db_w(table: ob.MeasuredPDProvider) -> float:
     return float(brentq(residual, 0, 1e-3, xtol=1e-16))
 
 
-def synthetic_psd(case: ob.PDCase) -> ob.MeasuredPSD:
-    """合成した光＋暗ショット片側電流 PSD [A²/Hz] を白色 2 項と比較する。"""
+def synthetic_psd(case: ob.PDCase, *, include_rin: bool = False) -> ob.MeasuredPSD:
+    """片側ショット PSD [A²/Hz] に、指定時のみ背景光ゼロの合成 RIN を加える。"""
     assert case.acquisition is not None
-    acquisition = replace(case.acquisition, source="合成ショット雑音")
+    acquisition = replace(
+        case.acquisition,
+        source="合成ショット雑音＋RIN" if include_rin else "合成ショット雑音",
+    )
 
-    def spectrum(level: ob.PDLevel) -> ob.CurrentPSD:
+    def spectrum(level: ob.PDLevel, role: Literal["P0", "P1"]) -> ob.CurrentPSD:
         density = 2 * ob.Q_E * level.total_current_a
+        conditions = None
+        if include_rin:
+            # 合成する測定側の条件。照合先の RX を変更してもこの記録は固定する。
+            rin_db_per_hz = -150.0
+            conditions = ob.RINConditions(
+                source_id="laser-A",
+                source_revision="bias-v1",
+                rin_reference="total",
+                rin_db_per_hz=rin_db_per_hz,
+                noise_bandwidth_hz=50e9,
+                signal_power_w=level.optical_power_w,
+                background_power_w=0,
+            )
+            amplitude_a = (
+                level.differential_responsivity_a_per_w * level.optical_power_w
+            )
+            density += amplitude_a**2 * ob.rin_db_per_hz_to_linear(rin_db_per_hz)
         return ob.CurrentPSD(
             acquisition=acquisition,
             optical_power_w=level.optical_power_w,
-            components="photo_dark",
+            level=role,
+            components="photo_dark_rin" if include_rin else "photo_dark",
+            rin_conditions=conditions,
             plane="pd_current",
             floor="removed",
             unit="A^2/Hz",
@@ -96,7 +119,34 @@ def synthetic_psd(case: ob.PDCase) -> ob.MeasuredPSD:
             densities_a2_per_hz=(density, density),
         )
 
-    return ob.MeasuredPSD(level0=spectrum(case.level0), level1=spectrum(case.level1))
+    return ob.MeasuredPSD(
+        level0=spectrum(case.level0, "P0"), level1=spectrum(case.level1, "P1")
+    )
+
+
+def rin_check(table: ob.MeasuredPDProvider) -> None:
+    """受信 OMA −13.6 dBm で、同一光源の PSD 置換と RIN 変更時の試算を示す。"""
+    light = ob.OpticalInput(
+        source_plane="pd",
+        purpose="R06",
+        oma_w=ob.dbm_to_watt(-13.6),
+        er_db=6,
+        source_id="laser-A",
+        source_revision="bias-v1",
+    )
+    case = table.evaluate(light, frequency_hz=50e9)
+    recorded = synthetic_psd(case, include_rin=True)
+    same = ob.evaluate_receiver(case, RX, expected=EXPECTED, measured_psd=recorded)
+    # 別の RIN 条件では光・暗ショットだけの表を使い、白色 RIN を再計算する。
+    changed = ob.evaluate_receiver(
+        case,
+        replace(RX, rin_db_per_hz=-130),
+        expected=EXPECTED,
+        measured_psd=synthetic_psd(case),
+    )
+    print("  仮想 A　−13.6 dBm、背景光 0 W、総光基準")
+    print(f"  −150 dB/Hz、RIN 込み PSD で BER {same.ber:.6e}")
+    print(f"  −130 dB/Hz、ショット PSD と白色 RIN で BER {changed.ber:.6e}")
 
 
 def linear_dark_check() -> None:
@@ -161,6 +211,8 @@ def main() -> None:
         print(
             f"  目標 BER 10⁻¹² の感度側（表＋白色、−14〜−13 dBm） {search.required_oma_dbm:.6f} dBm"
         )
+        if name == "A":
+            rin_check(table)
     linear_dark_check()
 
 

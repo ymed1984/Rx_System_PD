@@ -58,15 +58,16 @@ class StaticPDProvider:
                 "BER with a bandwidth curve requires symbol_rate_baud [Bd]."
             )
         knots = tuple(point.average_power_w for point in pd.bandwidth_curve)
+        static = pd.saturation_model == "static_1db"
         return PDRange(
             average=PowerDomain((PowerInterval(upper_w=knots[-1]),), knots)
             if knots
             else PowerDomain(),
             max_level1_power_w=pd.max_level1_power_w,
             max_average_power_w=pd.max_average_power_w,
-            static_p1_w=pd.saturation_power_w
-            if pd.saturation_model == "static_1db"
-            else None,
+            static_p1_w=pd.saturation_power_w if static else None,
+            static_p1_source=pd.saturation_model,
+            static_p1_absence=None if static else "not_applicable",
         )
 
     def evaluate_dc(self, optical_power_w: float) -> PDLevel:

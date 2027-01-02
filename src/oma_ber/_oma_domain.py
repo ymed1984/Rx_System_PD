@@ -1,14 +1,19 @@
 """Project PD power domains into continuous PD-input OMA ranges."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from math import inf
 
 from oma_ber.modulation import nrz_levels_from_oma_er
-from oma_ber.pd_range import PDRange
+from oma_ber.pd_range import PDRange, PowerDomain
 from oma_ber.units import watt_to_dbm
 
-# Only for round trips through optical level ratios and dBm at a common bound.
+# Compare projected bounds in dBm independently of the BER residual.
 _BOUND_DB = 1e-12
+
+
+def _same_bound(a_dbm: float, b_dbm: float) -> bool:
+    return abs(a_dbm - b_dbm) <= _BOUND_DB
 
 
 @dataclass(frozen=True)
@@ -33,20 +38,27 @@ class SearchInterval:
             self.width_db == 0 and self.lower_closed and self.upper_closed
         )
 
+    def _edge(self, *, upper: bool) -> tuple[float, bool, frozenset[str]]:
+        if upper:
+            return self.upper_dbm, self.upper_closed, self.upper_reasons
+        return self.lower_dbm, self.lower_closed, self.lower_reasons
 
-def _intersect(a: SearchInterval, b: SearchInterval) -> SearchInterval | None:
+
+def _intersect(
+    a: SearchInterval,
+    b: SearchInterval,
+    *,
+    same: Callable[[float, float], bool] = _same_bound,
+) -> SearchInterval | None:
     lo, hi = max(a.lower_dbm, b.lower_dbm), min(a.upper_dbm, b.upper_dbm)
-    if lo - hi > _BOUND_DB:
+    if lo > hi and not same(lo, hi):
         return None
     # The same limit can round either side of the opposite search bound.
     # Snap only opposing limits, never two neighbouring pieces of a union.
-    if (
-        abs(a.lower_dbm - b.upper_dbm) <= _BOUND_DB
-        or abs(b.lower_dbm - a.upper_dbm) <= _BOUND_DB
-    ):
+    if same(a.lower_dbm, b.upper_dbm) or same(b.lower_dbm, a.upper_dbm):
         hi = lo
-    left = [s for s in (a, b) if lo - s.lower_dbm <= _BOUND_DB]
-    right = [s for s in (a, b) if s.upper_dbm - hi <= _BOUND_DB]
+    left = [s for s in (a, b) if same(lo, s.lower_dbm)]
+    right = [s for s in (a, b) if same(hi, s.upper_dbm)]
     piece = SearchInterval(
         lo,
         hi,
@@ -116,19 +128,69 @@ def _join(pieces: list[SearchInterval]) -> tuple[SearchInterval, ...]:
     return tuple(merged)
 
 
+def _power_axis(
+    domain: PowerDomain, ratio: float, reason: str | None = None
+) -> tuple[list[SearchInterval], set[float]]:
+    """Map a power [W] to OMA [dBm] using its ratio to OMA at fixed ER."""
+
+    def project(w: float) -> float:
+        return watt_to_dbm(w / ratio) if w else -inf
+
+    pieces = [
+        SearchInterval(
+            project(i.lower_w),
+            inf if i.upper_w is None else project(i.upper_w),
+            i.lower_closed,
+            i.upper_closed,
+            frozenset({reason or i.lower_reason}),
+            frozenset({reason or i.upper_reason}),
+        )
+        for i in domain.intervals
+    ]
+    return pieces, {project(w) for w in domain.knots_w if w}
+
+
 def _project(
-    data: PDRange, er_db: float, lower: float, upper: float, limit_to_saturation: bool
+    data: PDRange,
+    er_db: float,
+    lower: float,
+    upper: float,
+    limit_to_saturation: bool,
+    *,
+    restrictions: tuple[tuple[str, tuple[SearchInterval, ...]], ...] = (),
+    extra_knots: tuple[float, ...] = (),
 ) -> tuple[list[SearchInterval], list[SearchInterval], tuple[float, ...]]:
+    if limit_to_saturation and data.static_p1_status == "unknown":
+        raise ValueError(
+            "limit_to_saturation=True but static_p1_w [W] is unknown "
+            f"({data.static_p1_source}). Supply the static 1 dB point at these conditions."
+        )
     unit = nrz_levels_from_oma_er(1.0, er_db)
     search = frozenset({"search"})
     valid = [SearchInterval(lower, upper, True, True, search, search)]
     excluded: list[SearchInterval] = []
-    knots: set[float] = set()
+    knots = set(extra_knots)
+    gaps: list[tuple[float, float]] = []
 
-    def restrict(domains: list[SearchInterval]) -> None:
+    def same_piece_bound(x: float, y: float) -> bool:
+        # Later limits (including static P1) must respect gaps even after
+        # the search has been clipped to a single point.
+        if not _same_bound(x, y):
+            return False
+        if x == y or not gaps:
+            return True
+        lo, hi = min(x, y), max(x, y)
+        return not any(lo < right and hi > left for left, right in gaps)
+
+    def restrict(domains: list[SearchInterval], fallback: str = "calibration") -> None:
+        gaps.extend((a.upper_dbm, b.lower_dbm) for a, b in zip(domains, domains[1:]))
         next_valid = []
         for span in valid:
-            kept = [s for d in domains if (s := _intersect(span, d)) is not None]
+            kept = [
+                s
+                for d in domains
+                if (s := _intersect(span, d, same=same_piece_bound)) is not None
+            ]
             next_valid.extend(kept)
             reasons = frozenset().union(
                 *(
@@ -138,7 +200,7 @@ def _project(
                     for d in domains
                 )
             )
-            excluded.extend(_gaps(span, kept, reasons or frozenset({"calibration"})))
+            excluded.extend(_gaps(span, kept, reasons or frozenset({fallback})))
         valid[:] = next_valid
 
     for domain, ratio in (
@@ -146,24 +208,11 @@ def _project(
         (data.level1, unit.p1_w),
         (data.average, unit.pavg_w),
     ):
-
-        def project(w: float, scale: float = ratio) -> float:
-            return watt_to_dbm(w / scale) if w else -inf
-
-        restrict(
-            [
-                SearchInterval(
-                    project(i.lower_w),
-                    inf if i.upper_w is None else project(i.upper_w),
-                    i.lower_closed,
-                    i.upper_closed,
-                    frozenset({i.lower_reason}),
-                    frozenset({i.upper_reason}),
-                )
-                for i in domain.intervals
-            ]
-        )
-        knots.update(project(w) for w in domain.knots_w if w)
+        pieces, cuts = _power_axis(domain, ratio)
+        restrict(pieces)
+        knots.update(cuts)
+    for reason, pieces in restrictions:
+        restrict(list(pieces), reason)
 
     # Compare optical ratings in W and preserve simultaneous limits.
     limits = {
@@ -178,7 +227,7 @@ def _project(
     if limits:
         cap = watt_to_dbm(min(limits.values()))
         reasons = frozenset(
-            k for k, w in limits.items() if watt_to_dbm(w) - cap <= _BOUND_DB
+            k for k, w in limits.items() if same_piece_bound(watt_to_dbm(w), cap)
         )
         restrict([SearchInterval(-inf, cap, upper_reasons=reasons)])
     return valid, excluded, tuple(sorted(k for k in knots if lower <= k <= upper))

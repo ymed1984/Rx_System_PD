@@ -1,4 +1,4 @@
-"""同じ仮想 PD の TIA 比較と、固定暗電流だけを変えた単点比較。"""
+"""仮想 PD の TIA・暗電流の単点比較と、背景光がある場合の RIN 基準の比較。"""
 
 from dataclasses import replace
 from pathlib import Path
@@ -87,6 +87,24 @@ def main() -> None:
         device = replace(pd, dark_current_a=dark_na * 1e-9)
         changed = StaticPDProvider(device, acquired).evaluate(trial, frequency_hz=50e9)
         show(f"{dark_na} nA", changed, rx)
+
+    # R05 の独立した例。送信 ER は背景光を加える前の値。
+    linear = StaticPDProvider(Photodiode(0.9, 1e-9, 80e9), acquired)
+    light = OpticalInput(
+        source_plane="tx",
+        purpose="一定背景光での RIN 比較",
+        oma_w=dbm_to_watt(-13),
+        er_db=6.0,
+        background_power_w=100e-6,
+    )
+    data = linear.evaluate(light, frequency_hz=50e9)
+    print(
+        f"線形 PD　送信 OMA −13 dBm、損失 0 dB、背景光 100 µW、"
+        f"送信 ER {light.signal_levels.er_db:g} dB、受信 ER {light.levels.er_db:.6f} dB"
+    )
+    for reference, label in (("total", "総光基準"), ("signal", "送信光基準")):
+        result = evaluate_receiver(data, rx, expected=expected, rin_reference=reference)
+        print(f"{label}  BER {result.ber:.6e}")
 
 
 if __name__ == "__main__":
